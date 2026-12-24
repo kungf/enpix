@@ -13,7 +13,7 @@ final cloudMediaRepositoryProvider = Provider<CloudMediaRepository>((ref) {
     s3: ref.watch(s3ServiceProvider),
     crypto: ref.watch(cryptoServiceProvider),
     sessionMasterKey: () => creds.sessionMasterKey,
-    cache: (id, bytes) => ref.read(thumbnailCacheProvider).save(id, bytes),
+    store: ref.watch(thumbnailStoreProvider),
   );
 });
 

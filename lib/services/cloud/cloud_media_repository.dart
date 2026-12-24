@@ -5,6 +5,8 @@ import 'package:logging/logging.dart';
 
 import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/core/utils/retry.dart';
+import 'package:enpix/services/cache/thumbnail_record.dart';
+import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
 import 'package:enpix/services/storage/s3_service.dart';
@@ -81,13 +83,13 @@ class CloudMediaRepository implements CloudMediaGateway {
     required S3Service s3,
     required CryptoService crypto,
     required Uint8List? Function() sessionMasterKey,
-    Future<void> Function(String assetId, Uint8List bytes)? cache,
+    ThumbnailStore? store,
     int maxAttempts = kCloudMaxAttempts,
     Future<void> Function(Duration delay) sleep = _defaultSleep,
   })  : _s3 = s3,
         _crypto = crypto,
         _sessionMasterKey = sessionMasterKey,
-        _cache = cache,
+        _store = store,
         _maxAttempts = maxAttempts,
         _sleep = sleep;
 
@@ -96,7 +98,7 @@ class CloudMediaRepository implements CloudMediaGateway {
   final S3Service _s3;
   final CryptoService _crypto;
   final Uint8List? Function() _sessionMasterKey;
-  final Future<void> Function(String assetId, Uint8List bytes)? _cache;
+  final ThumbnailStore? _store;
   final int _maxAttempts;
   final Future<void> Function(Duration delay) _sleep;
 
@@ -121,9 +123,25 @@ class CloudMediaRepository implements CloudMediaGateway {
     return List<CloudMedia>.unmodifiable(items);
   }
 
-  /// Downloads and decrypts one thumbnail, refreshing the disk cache.
+  /// Returns a cached thumbnail when available, otherwise downloads and
+  /// decrypts one, refreshing the local cache.
   @override
   Future<Uint8List> loadThumbnail(CloudMedia media) async {
+    if (_sessionMasterKey() == null) {
+      throw const CloudMediaException('会话已锁定，请先解锁');
+    }
+
+    Uint8List? cached;
+    try {
+      cached = await _store?.load(media.fileId);
+    } on Exception catch (e) {
+      _log.warning('Thumbnail cache read failed: ${media.fileId} — $e');
+    }
+    if (cached != null) {
+      _log.fine('Thumbnail cache hit: ${media.fileId}');
+      return cached;
+    }
+
     final meta = await _withRetry(() => _s3.headObject(media.thumbnailKey));
     final dekB64 = meta[kMetadataDek];
     if (dekB64 == null) {
@@ -134,7 +152,19 @@ class CloudMediaRepository implements CloudMediaGateway {
 
     // Cache write failure must not hide a successful decrypt.
     try {
-      await _cache?.call(media.fileId, plaintext);
+      await _store?.save(
+        ThumbnailRecord(
+          fileId: media.fileId,
+          createdAtMs: media.createdAt.millisecondsSinceEpoch,
+          uploadedAtMs: media.uploadedAt?.millisecondsSinceEpoch,
+          thumbnailSize: plaintext.length,
+          cachedAtMs: 0,
+          lastAccessedAtMs: 0,
+        ),
+        plaintext,
+      );
+    } on ArgumentError catch (e) {
+      _log.warning('Thumbnail cache save rejected: ${media.fileId} — $e');
     } on Exception catch (e) {
       _log.warning('Thumbnail cache save failed: ${media.fileId} — $e');
     }
@@ -197,10 +227,19 @@ class CloudMediaRepository implements CloudMediaGateway {
       try {
         await _deleteObject(item.originalKey);
         await _deleteObject(item.thumbnailKey);
-        deleted++;
       } on Exception catch (e) {
         _log.warning('Delete failed: ${item.originalKey} — $e');
         failures.add(CloudDeleteFailure(media: item, error: e));
+        continue;
+      }
+
+      deleted++;
+      try {
+        await _store?.delete(item.fileId);
+      } on Exception catch (e) {
+        // The cloud objects are gone; a local cache purge failure must not
+        // turn a successful delete into a failure.
+        _log.warning('Thumbnail cache purge failed: ${item.fileId} — $e');
       }
     }
     _log.info('Deleted $deleted cloud items, ${failures.length} failed');

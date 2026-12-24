@@ -8,7 +8,8 @@ import 'network/network_guard.dart';
 import 'settings/upload_settings_provider.dart';
 import 'storage/s3_service.dart';
 import 'upload/upload_tracker.dart';
-import 'cache/thumbnail_cache.dart';
+import 'cache/file_thumbnail_store.dart';
+import 'cache/thumbnail_store.dart';
 import 'ttl/ttl_engine.dart';
 import 'upload/upload_service.dart';
 import 'upload/backup_manager.dart';
@@ -42,8 +43,11 @@ final recoveryServiceProvider = Provider<RecoveryService>((ref) {
 
 final uploadTrackerProvider = Provider<UploadTracker>((ref) => UploadTracker());
 
-final thumbnailCacheProvider =
-    Provider<ThumbnailCache>((ref) => ThumbnailCache());
+final thumbnailStoreProvider = Provider<ThumbnailStore>((ref) {
+  final store = FileThumbnailStore();
+  ref.onDispose(store.dispose);
+  return store;
+});
 
 final ttlEngineProvider = Provider<TtlEngine>((ref) {
   return TtlEngine(ref.watch(uploadTrackerProvider));
@@ -67,7 +71,7 @@ final backupManagerProvider =
       ref.watch(s3ServiceProvider),
     ),
     ref.watch(uploadTrackerProvider),
-    ref.watch(thumbnailCacheProvider),
+    ref.watch(thumbnailStoreProvider),
     ref.watch(credentialServiceProvider),
     ref.watch(s3ServiceProvider),
     ref.watch(deviceServiceProvider),

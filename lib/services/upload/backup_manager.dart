@@ -7,7 +7,8 @@ import '../crypto/credential_service.dart';
 import '../device_service.dart';
 import '../network/network_guard.dart';
 import '../storage/s3_service.dart';
-import '../cache/thumbnail_cache.dart';
+import '../cache/thumbnail_record.dart';
+import '../cache/thumbnail_store.dart';
 import 'upload_service.dart';
 import 'upload_tracker.dart';
 import 'backup_task.dart';
@@ -20,23 +21,26 @@ class BackupManager extends StateNotifier<BackupTask> {
   final Logger _log = Logger('BackupManager');
   final UploadService _uploader;
   final UploadTracker _tracker;
-  final ThumbnailCache _cache;
+  final ThumbnailStore _thumbnailStore;
   final CredentialService _credService;
   final S3Service _s3;
   final DeviceService _deviceService;
   final NetworkGuard _networkGuard;
+  final DateTime Function() _now;
 
   bool _cancelled = false;
 
   BackupManager(
     this._uploader,
     this._tracker,
-    this._cache,
+    this._thumbnailStore,
     this._credService,
     this._s3,
     this._deviceService,
-    this._networkGuard,
-  ) : super(BackupTask(startedAt: DateTime.now()));
+    this._networkGuard, {
+    DateTime Function()? now,
+  })  : _now = now ?? DateTime.now,
+        super(BackupTask(startedAt: DateTime.now()));
 
   /// Start a force-full backup — re-uploads everything regardless of S3 state.
   Future<void> startForceFull() async {
@@ -189,11 +193,26 @@ class BackupManager extends StateNotifier<BackupTask> {
           } else {
             completed++;
             totalBytes += r.size;
-            // Persist thumbnail — failure is non-fatal.
-            if (r.thumbData != null) {
+            // Persist thumbnail keyed by content hash — failure is non-fatal.
+            final thumbData = r.thumbData;
+            final record = ThumbnailRecord.fromUpload(
+              fileHash: r.fileHash,
+              assetId: r.assetId,
+              fileName: r.fileName,
+              mimeType: r.mimeType,
+              createdAt: r.createdAt,
+              uploadedAt: r.uploadedAt,
+              originalSize: r.originalSize,
+              thumbData: thumbData,
+            );
+            if (record != null && thumbData != null) {
               try {
-                await _cache.save(r.assetId, r.thumbData!);
-              } catch (e, st) {
+                await _thumbnailStore.save(record, thumbData);
+              } on ArgumentError catch (e) {
+                _log.warning(
+                  'Thumbnail cache save rejected: ${r.fileName} — $e',
+                );
+              } on Exception catch (e, st) {
                 _log.warning(
                   'Thumbnail cache save failed: ${r.fileName} — $e',
                   e,
@@ -222,6 +241,13 @@ class BackupManager extends StateNotifier<BackupTask> {
 
     // Persist upload records after batch.
     await _tracker.save();
+
+    // Flush the thumbnail index once per run (index writes are debounced).
+    try {
+      await _thumbnailStore.flush();
+    } on Exception catch (e) {
+      _log.warning('Thumbnail index flush failed: $e');
+    }
 
     // Upload error report to S3 debug directory if there were failures.
     // Errors here are non-fatal — log but don't crash the backup.
@@ -394,6 +420,11 @@ class BackupManager extends StateNotifier<BackupTask> {
           remoteExists: result.remoteExists,
           size: result.size ?? 0,
           thumbData: result.thumbData,
+          fileHash: result.fileHash,
+          createdAt: asset.createDateTime,
+          uploadedAt: _now(),
+          mimeType: asset.mimeType ?? 'image/jpeg',
+          originalSize: plaintext.length,
         );
       } else {
         return _AssetResult(
@@ -426,6 +457,11 @@ class _AssetResult {
   final int size;
   final Uint8List? thumbData;
   final String? error;
+  final String? fileHash;
+  final DateTime? createdAt;
+  final DateTime? uploadedAt;
+  final String? mimeType;
+  final int? originalSize;
 
   const _AssetResult({
     required this.assetId,
@@ -435,5 +471,10 @@ class _AssetResult {
     this.size = 0,
     this.thumbData,
     this.error,
+    this.fileHash,
+    this.createdAt,
+    this.uploadedAt,
+    this.mimeType,
+    this.originalSize,
   });
 }

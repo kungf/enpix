@@ -99,6 +99,30 @@ void main() {
       expect(media.dateKey, '2026-03-07');
       expect(media.originalKey, 'enpix/dev/files/20260307/abc.enc');
     });
+
+    test('carries upload time from the listing', () {
+      final media = CloudMedia.fromObject(
+        const S3Object(
+          key: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+          size: 1234,
+          lastModified: '2026-03-07T12:34:56Z',
+        ),
+      );
+
+      expect(media!.uploadedAt, DateTime.utc(2026, 3, 7, 12, 34, 56));
+    });
+
+    test('leaves upload time null when the listing omits it', () {
+      final media = CloudMedia.fromObject(
+        const S3Object(
+          key: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+          size: 1234,
+          lastModified: '',
+        ),
+      );
+
+      expect(media!.uploadedAt, isNull);
+    });
   });
 
   test('formatDateKey pads month and day', () {

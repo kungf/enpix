@@ -8,6 +8,7 @@ import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/storage/s3_config_service.dart';
+import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_section.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_list_tile.dart';
 import 'package:enpix/presentation/screens/settings/dialogs/setup_password_dialog.dart';
@@ -440,6 +441,13 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     if (confirmed != true) return;
 
     try {
+      // Drop plaintext thumbnails before destroying the keys.
+      try {
+        await ref.read(thumbnailStoreProvider).clear();
+        ref.read(cloudThumbnailLoaderProvider).clear();
+      } on Exception catch (e) {
+        _log.warning('Thumbnail cache clear failed: $e');
+      }
       await cred.resetAll();
       await _refreshHasPassphrase();
       _showSnack('加密数据已重置，请重新设置密码', isError: false);

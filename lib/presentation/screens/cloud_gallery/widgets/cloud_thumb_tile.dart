@@ -49,7 +49,7 @@ class _CloudThumbTileState extends ConsumerState<CloudThumbTile> {
 
   Future<void> _load() async {
     final data = await ref.read(cloudThumbnailLoaderProvider).load(
-          widget.media.thumbnailKey,
+          widget.media.fileId,
           _fetch,
         );
     if (!mounted) return;

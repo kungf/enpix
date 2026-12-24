@@ -26,6 +26,9 @@ class ThumbnailLoader<K> {
   final List<_Job<K>> _queue = [];
   int _running = 0;
 
+  /// Drops every in-memory entry. In-flight fetches are left alone.
+  void clear() => _cache.clear();
+
   /// Returns the cached thumbnail for [key] if present, otherwise invokes
   /// [fetcher] (subject to the concurrency limit) and caches a non-null
   /// result. Concurrent callers for the same [key] share one in-flight fetch.
@@ -94,6 +97,6 @@ class _Job<K> {
 final localThumbnailLoaderProvider =
     Provider<ThumbnailLoader<String>>((ref) => ThumbnailLoader<String>());
 
-/// Throttled LRU cache for cloud thumbnails (key = S3 object key).
+/// Throttled LRU cache for cloud thumbnails (key = content hash).
 final cloudThumbnailLoaderProvider =
     Provider<ThumbnailLoader<String>>((ref) => ThumbnailLoader<String>());

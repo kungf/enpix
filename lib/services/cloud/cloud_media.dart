@@ -71,6 +71,7 @@ class CloudMedia {
     required this.deviceId,
     required this.createdAt,
     required this.thumbnailSize,
+    this.uploadedAt,
   });
 
   final String fileId;
@@ -82,6 +83,9 @@ class CloudMedia {
   final String deviceId;
   final DateTime createdAt;
   final int thumbnailSize;
+
+  /// Upload time from the S3 listing (`LastModified`), when available.
+  final DateTime? uploadedAt;
 
   /// `YYYY-MM-DD`, used to group items by day.
   String get dateKey => formatDateKey(createdAt);
@@ -100,6 +104,7 @@ class CloudMedia {
       deviceId: parsed.deviceId,
       createdAt: parsed.createdAt,
       thumbnailSize: object.size,
+      uploadedAt: DateTime.tryParse(object.lastModified),
     );
   }
 
