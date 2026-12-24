@@ -36,7 +36,7 @@ class FileThumbnailStore implements ThumbnailStore {
   static const Duration _accessFlushInterval = Duration(seconds: 30);
   static const Duration _persistDelay = Duration(seconds: 2);
   static const String _indexFileName = 'index.json';
-  static const int _indexVersion = 1;
+  static const int _indexVersion = 2;
   static final RegExp _validFileId = RegExp(r'^[A-Za-z0-9_=-]{1,200}$');
 
   final Logger _log = Logger('FileThumbnailStore');
@@ -68,9 +68,17 @@ class FileThumbnailStore implements ThumbnailStore {
   }
 
   /// Total size of cached JPEGs in bytes.
+  @override
   Future<int> sizeInBytes() async {
     await _ensureLoaded();
     return _totalBytes;
+  }
+
+  /// Every cached record (read-only snapshot).
+  @override
+  Future<List<ThumbnailRecord>> records() async {
+    await _ensureLoaded();
+    return List<ThumbnailRecord>.unmodifiable(_entries.values);
   }
 
   /// Waits for pending index writes to finish.

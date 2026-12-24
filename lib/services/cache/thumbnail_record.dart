@@ -11,6 +11,7 @@ class ThumbnailRecord {
     required this.thumbnailSize,
     required this.cachedAtMs,
     required this.lastAccessedAtMs,
+    this.thumbnailKey,
     this.assetId,
     this.fileName,
     this.mimeType,
@@ -20,6 +21,10 @@ class ThumbnailRecord {
   });
 
   final String fileId;
+
+  /// Full S3 key of the encrypted thumbnail. Lets a cached entry be listed
+  /// and opened without an S3 listing.
+  final String? thumbnailKey;
   final String? assetId;
   final String? fileName;
   final String? mimeType;
@@ -44,6 +49,7 @@ class ThumbnailRecord {
   /// bytes (for example a video or an undecodable image).
   static ThumbnailRecord? fromUpload({
     required String? fileHash,
+    required String? thumbnailKey,
     required String assetId,
     required String fileName,
     required String? mimeType,
@@ -60,6 +66,7 @@ class ThumbnailRecord {
     }
     return ThumbnailRecord(
       fileId: fileHash,
+      thumbnailKey: thumbnailKey,
       assetId: assetId,
       fileName: fileName,
       mimeType: mimeType ?? 'image/jpeg',
@@ -74,6 +81,7 @@ class ThumbnailRecord {
 
   ThumbnailRecord copyWith({
     String? fileId,
+    String? thumbnailKey,
     String? assetId,
     String? fileName,
     String? mimeType,
@@ -86,6 +94,7 @@ class ThumbnailRecord {
   }) {
     return ThumbnailRecord(
       fileId: fileId ?? this.fileId,
+      thumbnailKey: thumbnailKey ?? this.thumbnailKey,
       assetId: assetId ?? this.assetId,
       fileName: fileName ?? this.fileName,
       mimeType: mimeType ?? this.mimeType,
@@ -106,6 +115,7 @@ class ThumbnailRecord {
   ThumbnailRecord mergedWith(ThumbnailRecord incoming) {
     return ThumbnailRecord(
       fileId: fileId,
+      thumbnailKey: thumbnailKey ?? incoming.thumbnailKey,
       assetId: assetId ?? incoming.assetId,
       fileName: fileName ?? incoming.fileName,
       mimeType: mimeType ?? incoming.mimeType,
@@ -120,6 +130,7 @@ class ThumbnailRecord {
 
   Map<String, dynamic> toJson() => {
         'fileId': fileId,
+        if (thumbnailKey != null) 'thumbnailKey': thumbnailKey,
         if (assetId != null) 'assetId': assetId,
         if (fileName != null) 'fileName': fileName,
         if (mimeType != null) 'mimeType': mimeType,
@@ -148,6 +159,7 @@ class ThumbnailRecord {
     }
     return ThumbnailRecord(
       fileId: fileId,
+      thumbnailKey: _string(json['thumbnailKey']),
       assetId: _string(json['assetId']),
       fileName: _string(json['fileName']),
       mimeType: _string(json['mimeType']),

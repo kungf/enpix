@@ -195,12 +195,17 @@ class BackupManager extends StateNotifier<BackupTask> {
             totalBytes += r.size;
             // Persist thumbnail keyed by content hash — failure is non-fatal.
             final thumbData = r.thumbData;
+            final fileHash = r.fileHash;
+            final createdAt = r.createdAt;
             final record = ThumbnailRecord.fromUpload(
-              fileHash: r.fileHash,
+              fileHash: fileHash,
+              thumbnailKey: fileHash != null && createdAt != null
+                  ? _s3.makeThumbKey(fileHash, createdAt)
+                  : null,
               assetId: r.assetId,
               fileName: r.fileName,
               mimeType: r.mimeType,
-              createdAt: r.createdAt,
+              createdAt: createdAt,
               uploadedAt: r.uploadedAt,
               originalSize: r.originalSize,
               thumbData: thumbData,

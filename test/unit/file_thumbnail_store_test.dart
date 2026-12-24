@@ -10,6 +10,7 @@ Uint8List _jpeg(int marker) => Uint8List.fromList([0xFF, 0xD8, 0xFF, marker]);
 
 ThumbnailRecord _record(
   String fileId, {
+  String? thumbnailKey,
   int? createdAtMs,
   int? uploadedAtMs,
   String? assetId,
@@ -19,6 +20,7 @@ ThumbnailRecord _record(
 }) =>
     ThumbnailRecord(
       fileId: fileId,
+      thumbnailKey: thumbnailKey,
       assetId: assetId,
       fileName: fileName,
       mimeType: 'image/jpeg',
@@ -81,6 +83,7 @@ void main() {
     await store.save(
       _record(
         'abc',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
         createdAtMs: exact.millisecondsSinceEpoch,
         uploadedAtMs: 111,
       ),
@@ -98,6 +101,10 @@ void main() {
     final meta = await store.metadata('abc');
     expect(meta!.createdAtMs, exact.millisecondsSinceEpoch);
     expect(meta.uploadedAtMs, 111);
+    expect(
+      meta.thumbnailKey,
+      'enpix/dev/thumbs/20260307/abc_thumb.enc',
+    );
     expect(await store.load('abc'), _jpeg(2));
   });
 
@@ -197,13 +204,34 @@ void main() {
     expect((await reopened.metadata('abc'))!.createdAtMs, 123);
   });
 
+  test('records returns every saved entry with its thumbnail key', () async {
+    await store.save(
+      _record(
+        'abc',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+        createdAtMs: 123,
+      ),
+      _jpeg(1),
+    );
+    await store.save(_record('def'), _jpeg(2));
+
+    final records = await store.records();
+
+    expect(records.map((r) => r.fileId), unorderedEquals(['abc', 'def']));
+    final abc = records.firstWhere((r) => r.fileId == 'abc');
+    expect(abc.thumbnailKey, 'enpix/dev/thumbs/20260307/abc_thumb.enc');
+    expect(await store.sizeInBytes(), 8);
+  });
+
   test('fromUpload requires a hash and thumbnail bytes', () {
     final createdAt = DateTime(2026, 1, 2, 3, 4);
     final uploadedAt = DateTime(2026, 1, 2, 5, 6);
+    const thumbKey = 'enpix/dev/thumbs/20260102/hash_thumb.enc';
 
     expect(
       ThumbnailRecord.fromUpload(
         fileHash: null,
+        thumbnailKey: thumbKey,
         assetId: 'a',
         fileName: 'f',
         mimeType: 'image/jpeg',
@@ -217,6 +245,7 @@ void main() {
 
     final record = ThumbnailRecord.fromUpload(
       fileHash: 'hash',
+      thumbnailKey: thumbKey,
       assetId: 'a',
       fileName: 'f',
       mimeType: 'image/jpeg',
@@ -228,6 +257,7 @@ void main() {
 
     expect(record, isNotNull);
     expect(record!.fileId, 'hash');
+    expect(record.thumbnailKey, thumbKey);
     expect(record.assetId, 'a');
     expect(record.createdAtMs, createdAt.millisecondsSinceEpoch);
     expect(record.uploadedAtMs, uploadedAt.millisecondsSinceEpoch);

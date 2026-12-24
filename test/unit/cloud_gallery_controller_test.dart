@@ -21,17 +21,25 @@ CloudMedia _media(String fileId, {int day = 7}) {
 }
 
 class _FakeGateway implements CloudMediaGateway {
-  _FakeGateway(this.items);
+  _FakeGateway(this.items, {this.cachedItems = const []});
 
   final List<CloudMedia> items;
+  final List<CloudMedia> cachedItems;
   final Set<String> failingDeletes = <String>{};
   final Map<String, CloudMediaContent> contents = <String, CloudMediaContent>{};
   int listCalls = 0;
+  int cachedListCalls = 0;
 
   @override
   Future<List<CloudMedia>> listThumbnails() async {
     listCalls++;
     return items;
+  }
+
+  @override
+  Future<List<CloudMedia>> listCachedThumbnails() async {
+    cachedListCalls++;
+    return cachedItems;
   }
 
   @override
@@ -64,7 +72,8 @@ class _FakeGateway implements CloudMediaGateway {
 }
 
 class _ThrowingGateway extends _FakeGateway {
-  _ThrowingGateway() : super(const []);
+  _ThrowingGateway([List<CloudMedia> cachedItems = const []])
+      : super(const [], cachedItems: cachedItems);
 
   @override
   Future<List<CloudMedia>> listThumbnails() async {
@@ -136,6 +145,46 @@ void main() {
 
       expect(controller.state.hasError, isTrue);
       expect(controller.state.errorMessage, contains('boom'));
+    });
+
+    test('shows cached items and marks offline when S3 fails', () async {
+      final cached = _media('cached', day: 6);
+      final gateway = _ThrowingGateway([cached]);
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+
+      await controller.load();
+
+      expect(controller.state.status, CloudGalleryStatus.ready);
+      expect(controller.state.isOffline, isTrue);
+      expect(controller.state.errorMessage, isEmpty);
+      expect(
+        controller.state.allDays
+            .expand((day) => day.items)
+            .map((m) => m.fileId),
+        ['cached'],
+      );
+      expect(gateway.cachedListCalls, 1);
+    });
+
+    test('replaces cached items with the S3 listing when online', () async {
+      final cached = _media('cached', day: 6);
+      final online = _media('online', day: 7);
+      final gateway = _FakeGateway([online], cachedItems: [cached]);
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+
+      await controller.load();
+
+      expect(controller.state.status, CloudGalleryStatus.ready);
+      expect(controller.state.isOffline, isFalse);
+      expect(
+        controller.state.allDays
+            .expand((day) => day.items)
+            .map((m) => m.fileId),
+        ['online'],
+      );
+      expect(gateway.cachedListCalls, 1);
     });
   });
 

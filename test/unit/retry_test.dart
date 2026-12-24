@@ -117,6 +117,7 @@ void main() {
         (1, const Duration(seconds: 1)),
         (2, const Duration(seconds: 2)),
       ]);
+      expect(attempts, 3);
     });
 
     test('jitter scales the delay within ±25%', () async {
@@ -137,6 +138,7 @@ void main() {
         throwsException,
       );
       expect(delays.single.inMilliseconds, 750);
+      expect(attempts, 2);
     });
   });
 

@@ -6,6 +6,7 @@ import 'widgets/security_section.dart';
 import 'widgets/upload_section.dart';
 import 'widgets/ttl_section.dart';
 import 'widgets/storage_section.dart';
+import 'widgets/cache_section.dart';
 import 'widgets/about_section.dart';
 
 /// Settings screen — iOS 18 grouped style, composed from modular sections.
@@ -36,6 +37,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           TtlSection(),
           SecuritySection(),
           StorageSection(),
+          CacheSection(),
           AboutSection(),
           SizedBox(height: AppSpacing.xxxxl),
         ],

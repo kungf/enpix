@@ -95,28 +95,44 @@ void main() {
 
   group('prefix trailing slash handling', () {
     test('prefix without trailing slash gets "/" separator', () {
-      final key = S3Service.generateKey('pics', fileId, createdAt,
-          deviceId: 'd1');
+      final key = S3Service.generateKey(
+        'pics',
+        fileId,
+        createdAt,
+        deviceId: 'd1',
+      );
       expect(key, startsWith('enpix/pics/d1/'));
     });
 
     test('prefix with trailing slash does not double it', () {
-      final key = S3Service.generateKey('pics/', fileId, createdAt,
-          deviceId: 'd1');
+      final key = S3Service.generateKey(
+        'pics/',
+        fileId,
+        createdAt,
+        deviceId: 'd1',
+      );
       expect(key, startsWith('enpix/pics/d1/'));
       expect(key, isNot(contains('//')));
     });
 
     test('empty prefix has no double slash', () {
-      final key = S3Service.generateKey('', fileId, createdAt,
-          deviceId: 'd1');
+      final key = S3Service.generateKey(
+        '',
+        fileId,
+        createdAt,
+        deviceId: 'd1',
+      );
       expect(key, startsWith('enpix/d1/'));
       expect(key, isNot(contains('//')));
     });
 
     test('prefix with multiple trailing slashes handled correctly', () {
-      final key = S3Service.generateKey('data//', fileId, createdAt,
-          deviceId: 'd1');
+      final key = S3Service.generateKey(
+        'data//',
+        fileId,
+        createdAt,
+        deviceId: 'd1',
+      );
       expect(key, startsWith('enpix/data//d1/'));
       expect(key, isNot(contains('///')));
     });

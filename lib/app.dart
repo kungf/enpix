@@ -132,21 +132,17 @@ class _MainScreenState extends ConsumerState<MainScreen> {
   /// desktop/web).
   int get _settingsTabIndex => _supportsPhotos ? 3 : 2;
 
+  void _openSettings() {
+    ref.read(settingsVisibleTickProvider.notifier).state++;
+    setState(() => _currentIndex = _settingsTabIndex);
+  }
+
   List<Widget> get _screens {
     return <Widget>[
       if (_supportsPhotos)
-        LocalGalleryScreen(
-          onNavigateToSettings: () =>
-              setState(() => _currentIndex = _settingsTabIndex),
-        ),
-      CloudGalleryScreen(
-        onNavigateToSettings: () =>
-            setState(() => _currentIndex = _settingsTabIndex),
-      ),
-      OverviewScreen(
-        onNavigateToSettings: () =>
-            setState(() => _currentIndex = _settingsTabIndex),
-      ),
+        LocalGalleryScreen(onNavigateToSettings: _openSettings),
+      CloudGalleryScreen(onNavigateToSettings: _openSettings),
+      OverviewScreen(onNavigateToSettings: _openSettings),
       const SettingsScreen(),
     ];
   }
@@ -157,7 +153,12 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       body: IndexedStack(index: _currentIndex, children: _screens),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
-        onDestinationSelected: (i) => setState(() => _currentIndex = i),
+        onDestinationSelected: (i) {
+          if (i == _settingsTabIndex) {
+            ref.read(settingsVisibleTickProvider.notifier).state++;
+          }
+          setState(() => _currentIndex = i);
+        },
         destinations: [
           if (_supportsPhotos)
             const NavigationDestination(

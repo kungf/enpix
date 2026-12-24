@@ -69,6 +69,7 @@ class CloudDeleteReport {
 /// crypto, or a photo library.
 abstract interface class CloudMediaGateway {
   Future<List<CloudMedia>> listThumbnails();
+  Future<List<CloudMedia>> listCachedThumbnails();
   Future<Uint8List> loadThumbnail(CloudMedia media);
   Future<CloudMediaContent> fetchOriginal(CloudMedia media);
   Future<CloudDeleteReport> deleteAll(Iterable<CloudMedia> items);
@@ -115,12 +116,38 @@ class CloudMediaRepository implements CloudMediaGateway {
       final media = CloudMedia.fromObject(object);
       if (media != null) items.add(media);
     }
+    _sortByNewest(items);
+    _log.info('Listed ${items.length} cloud thumbnails');
+    return List<CloudMedia>.unmodifiable(items);
+  }
+
+  /// Lists every locally cached thumbnail from the metadata index, newest
+  /// capture first — no S3 request needed.
+  @override
+  Future<List<CloudMedia>> listCachedThumbnails() async {
+    final store = _store;
+    if (store == null) return const <CloudMedia>[];
+    final List<ThumbnailRecord> records;
+    try {
+      records = await store.records();
+    } on Exception catch (e) {
+      _log.warning('Reading cached thumbnail index failed: $e');
+      return const <CloudMedia>[];
+    }
+    final items = <CloudMedia>[];
+    for (final record in records) {
+      final media = CloudMedia.fromRecord(record);
+      if (media != null) items.add(media);
+    }
+    _sortByNewest(items);
+    return List<CloudMedia>.unmodifiable(items);
+  }
+
+  static void _sortByNewest(List<CloudMedia> items) {
     items.sort((a, b) {
       final byDate = b.createdAt.compareTo(a.createdAt);
       return byDate != 0 ? byDate : b.fileId.compareTo(a.fileId);
     });
-    _log.info('Listed ${items.length} cloud thumbnails');
-    return List<CloudMedia>.unmodifiable(items);
   }
 
   /// Returns a cached thumbnail when available, otherwise downloads and
@@ -155,6 +182,7 @@ class CloudMediaRepository implements CloudMediaGateway {
       await _store?.save(
         ThumbnailRecord(
           fileId: media.fileId,
+          thumbnailKey: media.thumbnailKey,
           createdAtMs: media.createdAt.millisecondsSinceEpoch,
           uploadedAtMs: media.uploadedAt?.millisecondsSinceEpoch,
           thumbnailSize: plaintext.length,

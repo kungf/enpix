@@ -19,6 +19,12 @@ abstract interface class ThumbnailStore {
   /// Removes every entry (idempotent).
   Future<void> clear();
 
+  /// Every cached record, for listing without contacting S3.
+  Future<List<ThumbnailRecord>> records();
+
+  /// Total size of cached thumbnails in bytes.
+  Future<int> sizeInBytes();
+
   /// Persists any pending metadata updates.
   Future<void> flush();
 }

@@ -25,7 +25,7 @@ void main() {
   /// Bypasses the real (slow) Argon2id crypto. Uses [restoreWithRecoveryKey]
   /// to activate a session and a keychain backing map to control
   /// [hasPassphrase] — no real key derivation needed.
-  final _dummyKey = Uint8List(32);
+  final dummyKey = Uint8List(32);
 
   setUp(() {
     backing = {};
@@ -108,7 +108,7 @@ void main() {
       'shows 已解锁 when passphrase is set and session is active',
       (tester) async {
         // Activate session without real crypto.
-        cred.restoreWithRecoveryKey(_dummyKey);
+        cred.restoreWithRecoveryKey(dummyKey);
         backing['has_passphrase'] = 'true';
 
         await pumpSecuritySection(tester);
@@ -124,7 +124,7 @@ void main() {
     testWidgets(
       'shows 已设置 · 未解锁 when passphrase exists but session inactive',
       (tester) async {
-        cred.restoreWithRecoveryKey(_dummyKey);
+        cred.restoreWithRecoveryKey(dummyKey);
         backing['has_passphrase'] = 'true';
         cred.endSession();
 
@@ -147,7 +147,7 @@ void main() {
 
         // Simulate what _setupPassphrase now does after the fix:
         // 1. activate session, 2. set _hasPassphrase, 3. tick rebuild.
-        cred.restoreWithRecoveryKey(_dummyKey);
+        cred.restoreWithRecoveryKey(dummyKey);
         backing['has_passphrase'] = 'true';
         container.read(sessionTickProvider.notifier).state++;
 
@@ -163,7 +163,7 @@ void main() {
     testWidgets(
       'active session renders 已解锁 regardless of _hasPassphrase',
       (tester) async {
-        cred.restoreWithRecoveryKey(_dummyKey);
+        cred.restoreWithRecoveryKey(dummyKey);
         // Deliberately DON'T set backing['has_passphrase'] —
         // _hasPassphrase starts false but isActive is true, so the UI
         // should still show "已解锁" (isActive has priority).
@@ -194,7 +194,7 @@ void main() {
       (tester) async {
         // Bypass real crypto — enableAutoUnlock only needs a session KEK
         // (Argon2id derivation hangs under the testWidgets fake clock).
-        cred.startSession(_dummyKey);
+        cred.startSession(dummyKey);
         backing['has_passphrase'] = 'true';
         await pumpSecuritySection(tester);
 
@@ -223,7 +223,7 @@ void main() {
     testWidgets(
       'disabling clears stored restore material',
       (tester) async {
-        cred.startSession(_dummyKey);
+        cred.startSession(dummyKey);
         backing['has_passphrase'] = 'true';
         await cred.enableAutoUnlock();
         await pumpSecuritySection(tester);

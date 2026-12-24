@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 
@@ -122,6 +123,50 @@ void main() {
       );
 
       expect(media!.uploadedAt, isNull);
+    });
+
+    test('rebuilds a cloud item from a cached record without S3', () {
+      final capturedAt = DateTime(2026, 3, 7, 8, 15);
+      final uploadedAt = DateTime(2026, 3, 8, 1);
+      final record = ThumbnailRecord(
+        fileId: 'abc',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+        createdAtMs: capturedAt.millisecondsSinceEpoch,
+        uploadedAtMs: uploadedAt.millisecondsSinceEpoch,
+        thumbnailSize: 4,
+        cachedAtMs: 0,
+        lastAccessedAtMs: 0,
+      );
+
+      final media = CloudMedia.fromRecord(record);
+
+      expect(media, isNotNull);
+      expect(media!.fileId, 'abc');
+      expect(media.thumbnailKey, 'enpix/dev/thumbs/20260307/abc_thumb.enc');
+      expect(media.originalKey, 'enpix/dev/files/20260307/abc.enc');
+      expect(media.deviceId, 'dev');
+      expect(media.createdAt, capturedAt);
+      expect(media.uploadedAt, uploadedAt);
+      expect(media.thumbnailSize, 4);
+    });
+
+    test('rejects cached records without a usable thumbnail key', () {
+      const legacy = ThumbnailRecord(
+        fileId: 'abc',
+        thumbnailSize: 4,
+        cachedAtMs: 0,
+        lastAccessedAtMs: 0,
+      );
+      expect(CloudMedia.fromRecord(legacy), isNull);
+
+      const mismatched = ThumbnailRecord(
+        fileId: 'other',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+        thumbnailSize: 4,
+        cachedAtMs: 0,
+        lastAccessedAtMs: 0,
+      );
+      expect(CloudMedia.fromRecord(mismatched), isNull);
     });
   });
 

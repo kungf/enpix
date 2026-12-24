@@ -159,7 +159,7 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
         subtitle: '在「照片」页面备份照片后，这里会显示',
       );
     }
-    return RefreshIndicator(
+    final list = RefreshIndicator(
       onRefresh: controller.load,
       child: ListView.builder(
         controller: _scrollCtrl,
@@ -179,6 +179,13 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
           );
         },
       ),
+    );
+    if (!state.isOffline) return list;
+    return Column(
+      children: [
+        _OfflineBanner(onRetry: controller.load),
+        Expanded(child: list),
+      ],
     );
   }
 
@@ -319,5 +326,47 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
         SnackBar(content: Text('保存失败: $e'), backgroundColor: red),
       );
     }
+  }
+}
+
+/// Shown above the grid when the S3 listing failed and the gallery is
+/// rendering the local thumbnail cache.
+class _OfflineBanner extends StatelessWidget {
+  const _OfflineBanner({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: context.colors.backgroundSecondary,
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.lg,
+        vertical: AppSpacing.xs,
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.cloud_off_rounded,
+            size: 16,
+            color: context.colors.labelSecondary,
+          ),
+          const SizedBox(width: AppSpacing.sm),
+          Expanded(
+            child: Text(
+              '离线模式 · 显示本地缓存的缩略图',
+              style: TextStyle(
+                fontSize: 13,
+                color: context.colors.labelSecondary,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: onRetry,
+            child: const Text('重试'),
+          ),
+        ],
+      ),
+    );
   }
 }

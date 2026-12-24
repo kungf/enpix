@@ -17,6 +17,13 @@ class _FakeS3 extends S3Service {
   final List<String> deletedKeys = [];
   int headCalls = 0;
   int getCalls = 0;
+  int listCalls = 0;
+
+  @override
+  Future<List<S3Object>> listObjects(String prefix) async {
+    listCalls++;
+    return const [];
+  }
 
   @override
   Future<Map<String, String>> headObject(String key) async {
@@ -38,7 +45,7 @@ class _FakeS3 extends S3Service {
 
 class _FakeStore implements ThumbnailStore {
   final Map<String, Uint8List> bytes = {};
-  final Map<String, ThumbnailRecord> records = {};
+  final Map<String, ThumbnailRecord> savedRecords = {};
   final List<String> deleted = [];
   bool failSave = false;
 
@@ -49,21 +56,28 @@ class _FakeStore implements ThumbnailStore {
   Future<void> save(ThumbnailRecord record, Uint8List jpeg) async {
     if (failSave) throw Exception('save failed');
     bytes[record.fileId] = jpeg;
-    records[record.fileId] = record;
+    savedRecords[record.fileId] = record;
   }
 
   @override
   Future<void> delete(String fileId) async {
     deleted.add(fileId);
     bytes.remove(fileId);
-    records.remove(fileId);
+    savedRecords.remove(fileId);
   }
 
   @override
   Future<void> clear() async {
     bytes.clear();
-    records.clear();
+    savedRecords.clear();
   }
+
+  @override
+  Future<List<ThumbnailRecord>> records() async => savedRecords.values.toList();
+
+  @override
+  Future<int> sizeInBytes() async =>
+      bytes.values.fold<int>(0, (sum, b) => sum + b.length);
 
   @override
   Future<void> flush() async {}
@@ -139,10 +153,11 @@ void main() {
     expect(s3.headCalls, 1);
     expect(s3.getCalls, 1);
 
-    final record = store.records['abc'];
+    final record = store.savedRecords['abc'];
     expect(record, isNotNull);
+    expect(record!.thumbnailKey, _media().thumbnailKey);
     expect(
-      record!.createdAtMs,
+      record.createdAtMs,
       _media().createdAt.millisecondsSinceEpoch,
     );
     expect(
@@ -208,6 +223,44 @@ void main() {
     final repo = _repo(crypto: crypto, master: master, s3: s3, store: store);
 
     expect(() => repo.loadThumbnail(_media()), throwsA(anything));
-    expect(store.records, isEmpty);
+    expect(store.savedRecords, isEmpty);
+  });
+
+  test('lists cached thumbnails without touching S3', () async {
+    final s3 = _FakeS3();
+    final store = _FakeStore();
+    ThumbnailRecord cached(String fileId, String dateSegment) =>
+        ThumbnailRecord(
+          fileId: fileId,
+          thumbnailKey: 'enpix/dev/thumbs/$dateSegment/${fileId}_thumb.enc',
+          createdAtMs: DateTime(
+            int.parse(dateSegment.substring(0, 4)),
+            int.parse(dateSegment.substring(4, 6)),
+            int.parse(dateSegment.substring(6, 8)),
+          ).millisecondsSinceEpoch,
+          thumbnailSize: 4,
+          cachedAtMs: 0,
+          lastAccessedAtMs: 0,
+        );
+    store.savedRecords['older'] = cached('older', '20260306');
+    store.savedRecords['abc'] = cached('abc', '20260307');
+    store.savedRecords['legacy'] = const ThumbnailRecord(
+      fileId: 'legacy',
+      thumbnailSize: 4,
+      cachedAtMs: 0,
+      lastAccessedAtMs: 0,
+    );
+    final repo = _repo(
+      crypto: CryptoService(),
+      master: Uint8List(32),
+      s3: s3,
+      store: store,
+    );
+
+    final items = await repo.listCachedThumbnails();
+
+    expect(items.map((m) => m.fileId), ['abc', 'older']);
+    expect(items.first.originalKey, 'enpix/dev/files/20260307/abc.enc');
+    expect(s3.listCalls, 0);
   });
 }

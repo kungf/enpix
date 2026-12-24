@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:logging/logging.dart';
 
 import 'package:enpix/presentation/shared/utils/date_label.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
@@ -37,6 +38,7 @@ class CloudGalleryState {
     this.selectedKeys = const <String>{},
     this.isWorking = false,
     this.workingLabel,
+    this.isOffline = false,
   });
 
   final CloudGalleryStatus status;
@@ -48,6 +50,10 @@ class CloudGalleryState {
   final Set<String> selectedKeys;
   final bool isWorking;
   final String? workingLabel;
+
+  /// True when the S3 listing failed and [days] comes from the local
+  /// thumbnail cache alone.
+  final bool isOffline;
 
   bool get isLoading => status == CloudGalleryStatus.loading;
   bool get hasError => status == CloudGalleryStatus.error;
@@ -65,6 +71,7 @@ class CloudGalleryState {
     bool? isWorking,
     String? workingLabel,
     bool clearWorkingLabel = false,
+    bool? isOffline,
   }) {
     return CloudGalleryState(
       status: status ?? this.status,
@@ -75,6 +82,7 @@ class CloudGalleryState {
       isWorking: isWorking ?? this.isWorking,
       workingLabel:
           clearWorkingLabel ? null : (workingLabel ?? this.workingLabel),
+      isOffline: isOffline ?? this.isOffline,
     );
   }
 }
@@ -98,17 +106,25 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
         _now = now,
         super(const CloudGalleryState());
 
+  static final Logger _log = Logger('CloudGalleryController');
+
   final CloudMediaGateway _repository;
   final PhotoSaver _photoSaver;
   final CloudConfigCheck _ensureConfigured;
   final DateTime Function() _now;
 
   int _visibleDays = kCloudVisibleDaysStep;
+  int _loadId = 0;
 
   /// Lists the cloud, replacing any previous state. Safe to call while a
   /// listing is already in flight — the second call is ignored.
+  ///
+  /// Cached thumbnails from the local metadata index are shown first so the
+  /// gallery works without waiting on S3; if the S3 listing fails, the
+  /// cached view stays and [CloudGalleryState.isOffline] is set.
   Future<void> load() async {
     if (state.isLoading) return;
+    final loadId = ++_loadId;
     _visibleDays = kCloudVisibleDaysStep;
     state = state.copyWith(
       status: CloudGalleryStatus.loading,
@@ -116,29 +132,73 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
       days: const <CloudMediaDay>[],
       errorMessage: '',
       selectedKeys: const <String>{},
+      isOffline: false,
     );
 
+    final S3ConfigResult config;
     try {
-      final config = await _ensureConfigured();
-      if (config != S3ConfigResult.configured) {
-        state = state.copyWith(
-          status: CloudGalleryStatus.error,
-          errorMessage: _configMessage(config),
-        );
-        return;
-      }
-      final items = await _repository.listThumbnails();
-      final days = _groupByDay(items);
+      config = await _ensureConfigured();
+    } on Exception catch (e) {
+      if (loadId != _loadId) return;
+      state = state.copyWith(
+        status: CloudGalleryStatus.error,
+        errorMessage: e.toString(),
+      );
+      return;
+    }
+    if (loadId != _loadId) return;
+    if (config != S3ConfigResult.configured) {
+      state = state.copyWith(
+        status: CloudGalleryStatus.error,
+        errorMessage: _configMessage(config),
+      );
+      return;
+    }
+
+    final cached = await _cachedItems();
+    if (loadId != _loadId) return;
+    if (cached.isNotEmpty) {
+      final days = _groupByDay(cached);
       state = state.copyWith(
         status: CloudGalleryStatus.ready,
         allDays: days,
         days: _visibleSlice(days),
       );
+    }
+
+    try {
+      final items = await _repository.listThumbnails();
+      if (loadId != _loadId) return;
+      final days = _groupByDay(items);
+      state = state.copyWith(
+        status: CloudGalleryStatus.ready,
+        allDays: days,
+        days: _visibleSlice(days),
+        isOffline: false,
+      );
     } on Exception catch (e) {
+      if (loadId != _loadId) return;
+      if (cached.isNotEmpty) {
+        _log.warning('Cloud listing failed; showing cached thumbnails: $e');
+        state = state.copyWith(
+          status: CloudGalleryStatus.ready,
+          isOffline: true,
+        );
+        return;
+      }
       state = state.copyWith(
         status: CloudGalleryStatus.error,
         errorMessage: e.toString(),
       );
+    }
+  }
+
+  Future<List<CloudMedia>> _cachedItems() async {
+    try {
+      return await _repository.listCachedThumbnails();
+    } on Exception catch (e) {
+      _log.warning('Cached thumbnail listing failed: $e');
+      return const <CloudMedia>[];
     }
   }
 

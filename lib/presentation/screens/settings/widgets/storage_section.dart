@@ -182,6 +182,7 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
         sk = existing.secretKey;
       }
     }
+    if (!mounted) return;
     if (ak.isEmpty || sk.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Access Key 和 Secret Key 不能为空')),

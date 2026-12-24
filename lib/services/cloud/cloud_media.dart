@@ -1,3 +1,4 @@
+import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 
 /// Segment names in the S3 key layout.
@@ -105,6 +106,34 @@ class CloudMedia {
       createdAt: parsed.createdAt,
       thumbnailSize: object.size,
       uploadedAt: DateTime.tryParse(object.lastModified),
+    );
+  }
+
+  /// Builds a cloud item from a cached thumbnail record, without S3.
+  ///
+  /// Returns null when the record has no usable thumbnail key (legacy
+  /// entries) or that key does not match the record's file id.
+  static CloudMedia? fromRecord(ThumbnailRecord record) {
+    final thumbnailKey = record.thumbnailKey;
+    if (thumbnailKey == null) return null;
+    final parsed = CloudMediaKey.parse(thumbnailKey);
+    if (parsed == null || parsed.fileId != record.fileId) return null;
+    final originalKey = originalKeyFor(thumbnailKey);
+    if (originalKey == null) return null;
+    final createdAtMs = record.createdAtMs;
+    final uploadedAtMs = record.uploadedAtMs;
+    return CloudMedia(
+      fileId: record.fileId,
+      thumbnailKey: thumbnailKey,
+      originalKey: originalKey,
+      deviceId: parsed.deviceId,
+      createdAt: createdAtMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(createdAtMs)
+          : parsed.createdAt,
+      thumbnailSize: record.thumbnailSize,
+      uploadedAt: uploadedAtMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(uploadedAtMs)
+          : null,
     );
   }
 
