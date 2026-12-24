@@ -23,23 +23,27 @@ class LocalAuthBiometric implements BiometricAuth {
       final enrolled = await _auth.getAvailableBiometrics();
       return canCheck || enrolled.isNotEmpty;
     } on Exception {
-      // Platform channel failures (rare device quirks) must not block
-      // unlocking — treat as "no biometrics" so the gate is skipped.
+      // Platform channel failures (rare device quirks) mean biometrics are
+      // unavailable — callers must fail closed and use the passphrase.
       return false;
     }
   }
 
   @override
-  Future<bool> authenticate({required String reason}) {
-    return _auth.authenticate(
-      localizedReason: reason,
-      options: const AuthenticationOptions(
-        // No device-passcode fallback — Enpix falls back to its own
-        // passphrase prompt instead, keeping the gate biometric-only.
-        biometricOnly: true,
-        // Resume the prompt if the app is backgrounded mid-auth.
-        stickyAuth: true,
-      ),
-    );
+  Future<bool> authenticate({required String reason}) async {
+    try {
+      return await _auth.authenticate(
+        localizedReason: reason,
+        options: const AuthenticationOptions(
+          // No device-passcode fallback — Enpix falls back to its own
+          // passphrase prompt instead, keeping the gate biometric-only.
+          biometricOnly: true,
+          // Resume the prompt if the app is backgrounded mid-auth.
+          stickyAuth: true,
+        ),
+      );
+    } on Exception {
+      return false;
+    }
   }
 }

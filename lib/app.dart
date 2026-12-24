@@ -2,14 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
+import 'core/constants/app_constants.dart';
 import 'core/theme/app_theme.dart';
 import 'presentation/screens/settings/settings_screen.dart';
 import 'presentation/screens/local_gallery/local_gallery_screen.dart';
 import 'presentation/screens/cloud_gallery/cloud_gallery_screen.dart';
 import 'presentation/screens/overview/overview_screen.dart';
+import 'presentation/screens/onboarding/onboarding_screen.dart';
+import 'presentation/shared/widgets/enpix_progress.dart';
 import 'services/background/backup_keepalive.dart';
+import 'services/crypto/keystore_sync.dart';
 import 'services/providers.dart';
 import 'services/session/session_lock.dart';
+import 'services/storage/s3_config_service.dart';
 
 /// Root widget of the Enpix app.
 ///
@@ -30,9 +35,132 @@ class EnpixApp extends StatelessWidget {
       themeMode: ThemeMode.system,
       initialRoute: '/',
       routes: {
-        '/': (_) => const MainScreen(),
+        '/': (_) => const RootGate(),
       },
     );
+  }
+}
+
+/// Shows the first-run onboarding wizard until it has been completed, then
+/// the main tabs.
+class RootGate extends ConsumerStatefulWidget {
+  const RootGate({super.key, this.mainBuilder});
+
+  /// Overridable in tests; defaults to [MainScreen].
+  final WidgetBuilder? mainBuilder;
+
+  @override
+  ConsumerState<RootGate> createState() => _RootGateState();
+}
+
+class _RootGateState extends ConsumerState<RootGate> {
+  final _log = Logger('RootGate');
+  late final SessionLock _sessionLock;
+  bool? _completed;
+  bool _loadFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // The session can be created during onboarding (step 3) before MainScreen
+    // mounts, so the background lock observer lives at the app root.
+    _sessionLock = SessionLock(
+      credentialService: ref.read(credentialServiceProvider),
+      onSessionLocked: () => ref.read(sessionTickProvider.notifier).state++,
+      onResumeAfterLock: _tryAutoUnlock,
+      isBusy: () => ref.read(backupManagerProvider).isRunning,
+    );
+    _sessionLock.attach(WidgetsBinding.instance);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _sessionLock.detach(WidgetsBinding.instance);
+    super.dispose();
+  }
+
+  /// Re-run the unlock path after a background timeout lock.
+  Future<void> _tryAutoUnlock() async {
+    final cred = ref.read(credentialServiceProvider);
+    final unlocked = await cred.autoUnlock();
+    if (!mounted || !unlocked) return;
+    await cred.enableDeviceUnlockIfNeverConfigured();
+    _log.info('KEK session re-unlocked after background lock');
+    if (!mounted) return;
+    ref.read(sessionTickProvider.notifier).state++;
+  }
+
+  Future<void> _load() async {
+    if (AppConstants.isIntegrationTest) {
+      if (mounted) setState(() => _completed = true);
+      return;
+    }
+    final onboarding = ref.read(onboardingServiceProvider);
+    try {
+      var completed = await onboarding.isCompleted();
+      if (!completed) {
+        // Existing installations from before onboarding shipped must not be
+        // sent through first-run setup (it could overwrite vault keys).
+        final cred = ref.read(credentialServiceProvider);
+        if (await cred.hasVaultMaterial()) {
+          await onboarding.complete();
+          completed = true;
+          _log.info('Existing vault detected — skipping onboarding');
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _completed = completed;
+        _loadFailed = false;
+      });
+    } on Exception catch (e) {
+      _log.warning('Onboarding state read failed: $e');
+      if (!mounted) return;
+      setState(() => _loadFailed = true);
+    }
+  }
+
+  void _finishOnboarding() {
+    if (mounted) setState(() => _completed = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loadFailed) {
+      return Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('无法读取应用状态'),
+              const SizedBox(height: 12),
+              FilledButton(
+                key: const Key('rootgate_retry'),
+                onPressed: () {
+                  setState(() {
+                    _loadFailed = false;
+                    _completed = null;
+                  });
+                  _load();
+                },
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final completed = _completed;
+    if (completed == null) {
+      return const Scaffold(
+        body: Center(child: EnpixCircularProgress()),
+      );
+    }
+    if (!completed) {
+      return OnboardingScreen(onFinished: _finishOnboarding);
+    }
+    return widget.mainBuilder?.call(context) ?? const MainScreen();
   }
 }
 
@@ -51,22 +179,12 @@ class MainScreen extends ConsumerStatefulWidget {
 
 class _MainScreenState extends ConsumerState<MainScreen> {
   final _log = Logger('MainScreen');
-  late final SessionLock _sessionLock;
   late final BackupKeepalive _backupKeepalive;
   int _currentIndex = 0;
 
   @override
   void initState() {
     super.initState();
-    // Clear the in-memory key session after a long background trip.
-    // A running backup defers the lock — it reads the session key per file.
-    _sessionLock = SessionLock(
-      credentialService: ref.read(credentialServiceProvider),
-      onSessionLocked: () => ref.read(sessionTickProvider.notifier).state++,
-      onResumeAfterLock: _tryAutoUnlock,
-      isBusy: () => ref.read(backupManagerProvider).isRunning,
-    );
-    _sessionLock.attach(WidgetsBinding.instance);
     // Keep the process alive while a backup runs so it survives
     // backgrounding (Android foreground service; iOS background task).
     _backupKeepalive = BackupKeepalive(
@@ -77,6 +195,9 @@ class _MainScreenState extends ConsumerState<MainScreen> {
           : null,
     );
     _backupKeepalive.attach(WidgetsBinding.instance);
+    // A backup may already be running when MainScreen mounts (started by
+    // onboarding) — seed the keepalive before subscribing to changes.
+    _backupKeepalive.onTaskChanged(ref.read(backupManagerProvider));
     ref.listenManual(
       backupManagerProvider,
       (_, next) => _backupKeepalive.onTaskChanged(next),
@@ -86,21 +207,8 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
   @override
   void dispose() {
-    _sessionLock.detach(WidgetsBinding.instance);
     _backupKeepalive.detach(WidgetsBinding.instance);
     super.dispose();
-  }
-
-  /// Re-run the startup unlock path after a background timeout lock: the
-  /// biometric gate prompts when auto-unlock is enabled; otherwise the
-  /// user unlocks manually in Settings.
-  Future<void> _tryAutoUnlock() async {
-    final unlocked = await ref.read(credentialServiceProvider).autoUnlock();
-    if (!mounted) return;
-    if (unlocked) {
-      _log.info('KEK session re-unlocked after background lock');
-      ref.read(sessionTickProvider.notifier).state++;
-    }
   }
 
   Future<void> _init() async {
@@ -108,9 +216,12 @@ class _MainScreenState extends ConsumerState<MainScreen> {
     final credService = ref.read(credentialServiceProvider);
     final unlocked = await credService.autoUnlock();
     if (unlocked) {
+      await credService.enableDeviceUnlockIfNeverConfigured();
       _log.info('KEK session auto-unlocked');
-      ref.read(sessionTickProvider.notifier).state++;
+      if (mounted) ref.read(sessionTickProvider.notifier).state++;
     }
+
+    await _retryPendingKeystoreSync();
 
     // Run TTL cleanup after unlock.
     try {
@@ -120,6 +231,25 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       }
     } catch (e) {
       _log.warning('TTL engine error: $e');
+    }
+  }
+
+  /// Retry a keystore upload that failed or was interrupted earlier.
+  Future<void> _retryPendingKeystoreSync() async {
+    final cred = ref.read(credentialServiceProvider);
+    if (!cred.isSessionActive) return;
+    if (!await cred.isKeystoreSyncPending()) return;
+    if (!mounted) return;
+    try {
+      final result =
+          await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
+      if (result != S3ConfigResult.configured || !mounted) return;
+      await syncKeystoreToS3(cred: cred, s3: ref.read(s3ServiceProvider));
+      _log.info('Pending keystore sync completed');
+    } on StateError catch (e) {
+      _log.warning('Pending keystore sync skipped: ${e.message}');
+    } on Exception catch (e) {
+      _log.warning('Pending keystore sync failed: $e');
     }
   }
 

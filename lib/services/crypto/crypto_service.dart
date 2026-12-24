@@ -59,13 +59,14 @@ class CryptoService {
     while (memory >= CryptoConstants.argon2MemoryFloor) {
       final sw = Stopwatch()..start();
       try {
-        await deriveKekWithParams(
+        final candidate = await deriveKekWithParams(
           passphrase,
           salt,
           memory: memory,
           iterations: ops,
         );
         sw.stop();
+        secureFree(candidate);
         if (sw.elapsedMilliseconds < _argon2ProbeTimeoutMs) {
           return (memory: memory, ops: ops);
         }
@@ -94,8 +95,6 @@ class CryptoService {
   Uint8List generateDek() => _random(CryptoConstants.xchacha20KeyLength);
   Uint8List generateNonce() => _random(CryptoConstants.xchacha20NonceLength);
   Uint8List generateMasterKey() => _random(CryptoConstants.xchacha20KeyLength);
-  Uint8List generateRecoveryKey() =>
-      _random(CryptoConstants.xchacha20KeyLength);
 
   Future<Uint8List> wrapKey(Uint8List key, Uint8List kek) async {
     final nonce = _random(CryptoConstants.keyWrapNonceLength);
@@ -105,6 +104,9 @@ class CryptoService {
   }
 
   Future<Uint8List> unwrapKey(Uint8List wrapped, Uint8List kek) async {
+    if (wrapped.length < CryptoConstants.keyWrapNonceLength + 16) {
+      throw const FormatException('Wrapped key is too short');
+    }
     final nonce = wrapped.sublist(0, CryptoConstants.keyWrapNonceLength);
     final macStart = wrapped.length - 16;
     final ct = wrapped.sublist(CryptoConstants.keyWrapNonceLength, macStart);
@@ -127,6 +129,9 @@ class CryptoService {
   }
 
   Future<Uint8List> decrypt(Uint8List data, Uint8List dek) async {
+    if (data.length < CryptoConstants.xchacha20NonceLength + 16) {
+      throw const FormatException('Ciphertext is too short');
+    }
     final nonce = data.sublist(0, CryptoConstants.xchacha20NonceLength);
     final macStart = data.length - 16;
     final ct = data.sublist(CryptoConstants.xchacha20NonceLength, macStart);

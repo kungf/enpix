@@ -1,36 +1,32 @@
-import 'dart:convert';
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logging/logging.dart';
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/core/errors/storage_exception.dart';
+import 'package:enpix/services/crypto/keystore_sync.dart';
 import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/storage/s3_config_service.dart';
 import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
+import 'package:enpix/presentation/shared/widgets/enpix_progress.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_section.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_list_tile.dart';
 import 'package:enpix/presentation/screens/settings/dialogs/setup_password_dialog.dart';
 import 'package:enpix/presentation/screens/settings/dialogs/unlock_and_reset_dialogs.dart';
-import 'package:enpix/presentation/screens/settings/dialogs/recovery_key_dialog.dart';
-import 'package:enpix/presentation/screens/settings/dialogs/recovery_input_dialog.dart';
-import 'package:enpix/presentation/screens/settings/dialogs/backup_reminder_dialog.dart';
 
-/// Fixed S3 paths under the system prefix.
-const _keystorePath = 'enpix/.sys/keystore';
-const _warningPath = 'enpix/.sys/WARNING';
-
-/// Encryption passphrase section — controls the passphrase that protects
-/// end-to-end encrypted cloud photos.
+/// Encryption and unlock settings.
 ///
-/// Three states:
-/// - **未设置**: no passphrase in Keychain → offer 设置.
-/// - **未解锁**: passphrase exists but session is not active (e.g. after an
-///   app restart where auto-unlock failed) → offer 解锁 and 找回密码.
-///   Crucially we must NOT offer 设置 here — setupPassphrase would generate
-///   a NEW Master Key and orphan every previously encrypted photo.
-/// - **已解锁**: session active → offer 修改 and 备份恢复密钥.
+/// Model:
+/// - **Device key** (default): everyday biometric unlock. The Master Key is
+///   wrapped by a device KEK stored in Keychain.
+/// - **Encryption password**: wraps the Master Key with an Argon2id KEK and
+///   syncs the keystore to S3 so the user can recover on a new device.
+///
+/// Password tile states:
+/// - **未设置** + session active: a device-key session exists → offer 设置 to
+///   add a password (re-wraps the existing Master Key; never regenerates).
+/// - **未设置** + no session: no unlock material yet → offer 设置 / 从云端恢复.
+/// - **已设置 · 未解锁**: password exists, session inactive → offer 解锁.
+/// - **已解锁**: session active with password → offer 修改.
 class SecuritySection extends ConsumerStatefulWidget {
   const SecuritySection({super.key});
 
@@ -40,34 +36,46 @@ class SecuritySection extends ConsumerStatefulWidget {
 
 class _SecuritySectionState extends ConsumerState<SecuritySection> {
   static final _log = Logger('SecuritySection');
+  bool _loaded = false;
   bool _hasPassphrase = false;
-  bool _autoUnlock = false;
+  bool _hasDeviceKey = false;
+  bool _deviceUnlockEnabled = false;
+  Future<bool?> _syncQueue = Future.value(true);
 
   @override
   void initState() {
     super.initState();
-    _refreshHasPassphrase();
-    _refreshAutoUnlock();
+    _refreshSecurityState();
   }
 
-  Future<void> _refreshHasPassphrase() async {
-    final has = await ref.read(credentialServiceProvider).hasPassphrase();
-    if (mounted && has != _hasPassphrase) {
-      setState(() => _hasPassphrase = has);
-    }
-  }
-
-  Future<void> _refreshAutoUnlock() async {
-    final enabled =
-        await ref.read(credentialServiceProvider).isAutoUnlockEnabled();
-    if (mounted && enabled != _autoUnlock) {
-      setState(() => _autoUnlock = enabled);
+  Future<void> _refreshSecurityState() async {
+    final cred = ref.read(credentialServiceProvider);
+    try {
+      final hasPassphrase = await cred.hasPassphrase();
+      final hasDeviceKey = await cred.hasDeviceKey();
+      final deviceUnlockEnabled =
+          hasDeviceKey && await cred.isDeviceUnlockEnabled();
+      if (!mounted) return;
+      setState(() {
+        _hasPassphrase = hasPassphrase;
+        _hasDeviceKey = hasDeviceKey;
+        _deviceUnlockEnabled = deviceUnlockEnabled;
+        _loaded = true;
+      });
+    } on Exception catch (e) {
+      _log.warning('Security state refresh failed: $e');
+      if (!mounted) return;
+      setState(() => _loaded = true);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     ref.watch(sessionTickProvider);
+    ref.listen<int>(
+      sessionTickProvider,
+      (_, __) => _refreshSecurityState(),
+    );
     final cred = ref.watch(credentialServiceProvider);
     final isActive = cred.isSessionActive;
 
@@ -79,63 +87,39 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
           iconColor:
               isActive ? context.colors.brandGreen : context.colors.brandGray,
           title: '加密密码',
-          subtitle: isActive
-              ? '已解锁'
-              : !_hasPassphrase
-                  ? '未设置'
-                  : '已设置 · 未解锁',
-          trailing: isActive
-              ? TextButton(
-                  onPressed: _changePassphrase,
-                  child: const Text('修改', style: TextStyle(fontSize: 15)),
-                )
-              : !_hasPassphrase
-                  ? Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        TextButton(
-                          onPressed: _restoreFromCloud,
-                          child: const Text(
-                            '从云端恢复',
-                            style: TextStyle(fontSize: 15),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
-                          onPressed: _setupPassphrase,
-                          child: const Text('设置'),
-                        ),
-                      ],
-                    )
-                  : TextButton(
-                      onPressed: _unlock,
-                      child: const Text('解锁', style: TextStyle(fontSize: 15)),
-                    ),
+          subtitle: _loaded ? _passwordSubtitle(isActive) : '加载中...',
+          trailing: _loaded
+              ? _passwordAction(isActive)
+              : const EnpixCircularProgress(size: 18),
         ),
-        if (_hasPassphrase)
+        if (_loaded && (_hasPassphrase || _hasDeviceKey))
           EnpixListTile(
             icon: Icons.fingerprint_rounded,
             iconColor: context.colors.brandPurple,
-            title: '自动解锁',
-            subtitle:
-                _autoUnlock ? '已开启 · 重启后免密码恢复会话，受生物识别保护' : '已关闭 · 重启后需手动输入密码解锁',
+            title: '刷脸解锁',
+            subtitle: _deviceUnlockEnabled
+                ? '已开启 · 打开 App 刷脸即可解锁照片'
+                : '已关闭 · 重启后需输入加密密码解锁',
             trailing: Switch(
-              value: _autoUnlock,
-              onChanged: _setAutoUnlock,
+              value: _deviceUnlockEnabled,
+              onChanged: _setDeviceUnlock,
             ),
           ),
-        if (_hasPassphrase)
+        if (_loaded && !_hasPassphrase && _hasDeviceKey && !isActive)
           EnpixListTile(
-            icon: Icons.key_rounded,
-            iconColor: context.colors.brandOrange,
-            title: '重置密码',
-            subtitle: '用恢复密钥重设密码',
+            icon: Icons.cloud_download_rounded,
+            iconColor: context.colors.brandBlue,
+            title: '从云端恢复',
+            subtitle: '刷脸解锁不可用时，用加密密码恢复加密空间',
             trailing: TextButton(
-              onPressed: _recoverWithKey,
-              child: const Text('重置', style: TextStyle(fontSize: 15)),
+              onPressed: _restoreFromCloud,
+              child: const Text(
+                '恢复',
+                style: TextStyle(fontSize: 15),
+              ),
             ),
           ),
-        if (_hasPassphrase && !isActive)
+        if (_loaded && (_hasPassphrase || _hasDeviceKey) && !isActive)
           EnpixListTile(
             icon: Icons.delete_forever_rounded,
             iconColor: context.colors.brandRed,
@@ -149,17 +133,73 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
               ),
             ),
           ),
-        if (isActive)
-          EnpixListTile(
-            icon: Icons.key_rounded,
-            iconColor: context.colors.brandPurple,
-            title: '备份恢复密钥',
-            subtitle: '忘记密码时恢复数据的唯一方式',
-            trailing: TextButton(
-              onPressed: _backupRecoveryKey,
-              child: const Text('备份', style: TextStyle(fontSize: 15)),
+      ],
+    );
+  }
+
+  String _passwordSubtitle(bool isActive) {
+    if (isActive) return _hasPassphrase ? '已解锁' : '未设置';
+    if (_hasPassphrase) return '已设置 · 未解锁';
+    return '未设置';
+  }
+
+  Widget _passwordAction(bool isActive) {
+    if (isActive && _hasPassphrase) {
+      return TextButton(
+        onPressed: _changePassphrase,
+        child: const Text('修改', style: TextStyle(fontSize: 15)),
+      );
+    }
+    if (isActive) {
+      // Device-key session without a password — setting one re-wraps the
+      // existing Master Key so the user can recover on a new device.
+      return FilledButton.tonal(
+        onPressed: _setupPassphrase,
+        child: const Text('设置'),
+      );
+    }
+    if (_hasPassphrase) {
+      if (_hasDeviceKey && _deviceUnlockEnabled) {
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextButton(
+              onPressed: _unlockWithBiometrics,
+              child: const Text('刷脸解锁', style: TextStyle(fontSize: 15)),
             ),
+            TextButton(
+              onPressed: _unlock,
+              child: const Text('解锁', style: TextStyle(fontSize: 15)),
+            ),
+          ],
+        );
+      }
+      return TextButton(
+        onPressed: _unlock,
+        child: const Text('解锁', style: TextStyle(fontSize: 15)),
+      );
+    }
+    if (_hasDeviceKey) {
+      return TextButton(
+        onPressed: _unlockWithBiometrics,
+        child: const Text('刷脸解锁', style: TextStyle(fontSize: 15)),
+      );
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextButton(
+          onPressed: _restoreFromCloud,
+          child: const Text(
+            '从云端恢复',
+            style: TextStyle(fontSize: 15),
           ),
+        ),
+        const SizedBox(width: 8),
+        FilledButton.tonal(
+          onPressed: _setupPassphrase,
+          child: const Text('设置'),
+        ),
       ],
     );
   }
@@ -175,38 +215,43 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     );
   }
 
-  /// Toggle auto-unlock. Enabling confirms the security trade-off first;
-  /// disabling is immediate.
-  Future<void> _setAutoUnlock(bool value) async {
-    if (value && !await _confirmEnableAutoUnlock()) return;
-
+  /// Toggle biometric (device-key) unlock. Enabling confirms the security
+  /// trade-off first; disabling is immediate but requires a password
+  /// fallback so the user can never lock themselves out.
+  Future<void> _setDeviceUnlock(bool value) async {
     final cred = ref.read(credentialServiceProvider);
+    if (value && !cred.isSessionActive) {
+      _showSnack('请先解锁后再开启刷脸解锁', isError: true);
+      return;
+    }
+    if (value && !await _confirmEnableDeviceUnlock()) return;
+
     try {
       if (value) {
-        await cred.enableAutoUnlock();
+        await cred.enableDeviceUnlock();
       } else {
-        await cred.disableAutoUnlock();
+        await cred.disableDeviceUnlock();
       }
-    } on StateError {
-      _showSnack('开启自动解锁前需要先解锁', isError: true);
+    } on StateError catch (e) {
+      _showSnack(e.message, isError: true);
       return;
     } on Exception catch (e) {
       _showSnack('操作失败: $e', isError: true);
       return;
     }
-    if (mounted) setState(() => _autoUnlock = value);
+    await _refreshSecurityState();
+    if (mounted) ref.read(sessionTickProvider.notifier).state++;
   }
 
-  /// Explicit risk disclosure before weakening the unlock posture.
-  Future<bool> _confirmEnableAutoUnlock() async {
+  Future<bool> _confirmEnableDeviceUnlock() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('开启自动解锁？'),
+        title: const Text('开启刷脸解锁？'),
         content: const Text(
-          '开启后，重启应用时无需输入密码即可恢复加密会话。'
-          '能解锁你手机的人也将能够查看你的云端照片。\n\n'
-          '建议确保设备已录入面容 ID 或指纹——验证通过后才会自动解锁。',
+          '开启后，打开 App 时刷脸即可解锁加密会话，无需输入密码。\n\n'
+          '能解锁你手机的人也将能够查看你的云端照片。'
+          '建议确保设备已录入面容 ID 或指纹。',
         ),
         actions: [
           TextButton(
@@ -227,122 +272,92 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     final cred = ref.read(credentialServiceProvider);
     final pw = await showSetupPasswordDialog(context);
     if (pw == null || pw.isEmpty) return;
+    if (await cred.hasPassphrase()) {
+      await _refreshSecurityState();
+      _showSnack('加密密码已存在，请使用「修改」', isError: true);
+      return;
+    }
+    final isActiveSession = cred.sessionMasterKey != null;
     // Keep the try-catch tight around the crypto operation so that UI
-    // updates and the follow-up backup reminder are not reported as
-    // "setup failed" errors.
+    // updates are not reported as "setup failed" errors.
     try {
-      // setupPassphrase activates the full session (KEK + Master Key) and
-      // persists the passphrase for auto-unlock itself.
-      await cred.setupPassphrase(pw);
+      if (!isActiveSession && !(await cred.hasVaultMaterial())) {
+        final hasRemote = await hasRemoteKeystore(
+          s3: ref.read(s3ServiceProvider),
+          configService: ref.read(s3ConfigServiceProvider),
+        );
+        if (!mounted) return;
+        if (hasRemote) {
+          _showSnack('云端已有加密备份，请使用「从云端恢复」', isError: true);
+          return;
+        }
+      }
+      if (isActiveSession) {
+        // A device-key session already holds the Master Key — re-wrap it
+        // with the password instead of generating a new one.
+        await cred.resetPassphrase(pw);
+      } else {
+        await cred.setupPassphrase(pw);
+        await cred.enableDeviceUnlockIfAvailable();
+      }
     } catch (e) {
       _showSnack('设置失败: $e', isError: true);
       return;
     }
-    if (mounted) setState(() => _hasPassphrase = true);
+    if (!mounted) return;
     ref.read(sessionTickProvider.notifier).state++;
-    // Double-check against Keychain as a safety net.
-    await _refreshHasPassphrase();
-    _showSnack('加密密码已设置', isError: false);
-    // Sync keystore to S3 so the user can recover on a new device.
-    _syncKeystore();
-    // Prompt the user to back up the recovery key — the only way to
-    // recover encrypted data if they forget their password.
-    if (mounted) {
-      final shouldBackup = await showBackupReminderDialog(context);
-      if (shouldBackup == true && mounted) {
-        await _backupRecoveryKey();
-      }
+    await _refreshSecurityState();
+    final synced = await _syncKeystore();
+    if (!mounted) return;
+    if (synced == true) {
+      _showSnack('加密密码已设置', isError: false);
+    } else if (synced == null) {
+      _showSnack('加密密码已设置，但尚未配置 S3 存储，无法云端恢复', isError: true);
+    } else {
+      _showSnack('加密密码已设置，但云端恢复密钥同步失败，请稍后重试', isError: true);
     }
   }
 
-  /// Unlock an existing passphrase — the entry point for the "已设置 · 未解锁"
-  /// state, e.g. after an app restart where auto-unlock failed.
+  /// Unlock an existing password — entry point for "已设置 · 未解锁".
   Future<void> _unlock() async {
     final cred = ref.read(credentialServiceProvider);
     final pw = await showUnlockDialog(context);
     if (pw == null || pw.isEmpty) return;
     try {
       await cred.unlockWithPassphrase(pw);
+      await cred.enableDeviceUnlockIfNeverConfigured();
+      if (!mounted) return;
       ref.read(sessionTickProvider.notifier).state++;
       // Ensure keystore is synced to S3 (migration + keep current).
-      _syncKeystore();
+      final synced = await _syncKeystore();
+      if (synced == false) {
+        _showSnack('已解锁，但云端恢复密钥同步失败，请检查存储设置', isError: true);
+      }
     } on WrongPassphraseException {
       _showSnack('密码错误', isError: true);
     } on Exception catch (e) {
       _showSnack('解锁失败: $e', isError: true);
     }
+    if (mounted) await _refreshSecurityState();
   }
 
-  /// Recover access with the 24-word recovery key, then set a new password.
-  /// The Master Key is preserved end-to-end, so all cloud photos stay
-  /// decryptable.
-  Future<void> _recoverWithKey() async {
-    final messenger = ScaffoldMessenger.of(context);
-    final brandRed = context.colors.brandRed;
-    final brandGreen = context.colors.brandGreen;
+  /// Unlock a device-key session with biometrics from the settings screen.
+  Future<void> _unlockWithBiometrics() async {
     final cred = ref.read(credentialServiceProvider);
-    final recovery = ref.read(recoveryServiceProvider);
-
-    final mnemonic = await showRecoveryInputDialog(context);
-    if (mnemonic == null || mnemonic.trim().isEmpty) return;
-
-    // Recovery downloads the wrapped Master Key from S3 — must be configured.
-    final s3Result = await ref.read(s3ConfigServiceProvider).ensureConfigured();
-    if (s3Result != S3ConfigResult.configured) {
-      if (mounted) {
-        messenger.showSnackBar(
-          SnackBar(
-            content: const Text('请先在设置中配置 S3 存储'),
-            backgroundColor: brandRed,
-          ),
-        );
-      }
-      return;
-    }
-
+    final bool unlocked;
     try {
-      final masterKey = await recovery.recoverFromMnemonic(
-        mnemonic: mnemonic,
-      );
-      cred.restoreWithRecoveryKey(masterKey);
+      unlocked = await cred.autoUnlock();
     } on Exception catch (e) {
-      if (mounted) {
-        messenger.showSnackBar(
-          SnackBar(content: Text('恢复失败: $e'), backgroundColor: brandRed),
-        );
-      }
+      _showSnack('刷脸解锁失败: $e', isError: true);
       return;
     }
-
     if (!mounted) return;
-    final newPw = await showSetupPasswordDialog(context);
-    if (newPw == null || newPw.isEmpty) {
-      // Session holds the recovered Master Key but no new password was set.
-      // Recovery can be retried later — nothing was written.
+    if (!unlocked) {
+      _showSnack('刷脸解锁未完成', isError: true);
       return;
     }
-
-    try {
-      await cred.resetPassphrase(newPw);
-      if (mounted) setState(() => _hasPassphrase = true);
-      ref.read(sessionTickProvider.notifier).state++;
-      // Re-sync keystore with the new KEK.
-      _syncKeystore();
-      if (mounted) {
-        messenger.showSnackBar(
-          SnackBar(
-            content: const Text('密码已重置，数据已恢复'),
-            backgroundColor: brandGreen,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        messenger.showSnackBar(
-          SnackBar(content: Text('重置失败: $e'), backgroundColor: brandRed),
-        );
-      }
-    }
+    ref.read(sessionTickProvider.notifier).state++;
+    await _refreshSecurityState();
   }
 
   Future<void> _changePassphrase() async {
@@ -354,8 +369,6 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     final newPw = await showSetupPasswordDialog(context);
     if (newPw == null || newPw.isEmpty) return;
 
-    // Keep the try-catch tight around the crypto operation so that the
-    // follow-up backup reminder is not reported as a "change failed" error.
     try {
       // changePassphrase verifies the old password internally and keeps the
       // session active with the new KEK.
@@ -367,71 +380,17 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
       _showSnack('修改失败: $e', isError: true);
       return;
     }
+    if (!mounted) return;
     ref.read(sessionTickProvider.notifier).state++;
-    _showSnack('密码已更新', isError: false);
-    // Re-sync keystore with the new KEK.
-    _syncKeystore();
-    // Remind the user to back up the recovery key if they haven't already.
-    if (mounted) {
-      final shouldBackup = await showBackupReminderDialog(context);
-      if (shouldBackup == true && mounted) {
-        await _backupRecoveryKey();
-      }
-    }
-  }
-
-  Future<void> _backupRecoveryKey() async {
-    final cred = ref.read(credentialServiceProvider);
-    final recovery = ref.read(recoveryServiceProvider);
-
-    if (cred.sessionMasterKey == null) {
-      _showSnack('请先解锁', isError: true);
-      return;
-    }
-
-    // Recovery blob is uploaded to S3 — ensure configuration is loaded.
-    final s3Result = await ref.read(s3ConfigServiceProvider).ensureConfigured();
-    if (s3Result != S3ConfigResult.configured) {
-      if (mounted) {
-        await showDialog<void>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('需要配置 S3 存储'),
-            content: const Text(
-              '恢复密钥需要上传到云端存储。请先在设置中配置 S3 存储信息，然后重新备份。',
-            ),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('确定'),
-              ),
-            ],
-          ),
-        );
-      }
-      return;
-    }
-
-    try {
-      final mnemonic = await recovery.setupRecovery(
-        masterKey: cred.sessionMasterKey!,
-      );
-
-      if (mounted) {
-        final confirmed = await showRecoveryKeyDialog(context, mnemonic);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(confirmed == true ? '恢复密钥已备份' : '请稍后备份恢复密钥'),
-              backgroundColor: confirmed == true
-                  ? context.colors.brandGreen
-                  : context.colors.brandOrange,
-            ),
-          );
-        }
-      }
-    } catch (e) {
-      _showSnack('备份失败: $e', isError: true);
+    // Re-sync keystore with the new KEK before reporting success.
+    final synced = await _syncKeystore();
+    if (!mounted) return;
+    if (synced == true) {
+      _showSnack('密码已更新', isError: false);
+    } else if (synced == null) {
+      _showSnack('密码已更新，但尚未配置 S3 存储，无法云端恢复', isError: true);
+    } else {
+      _showSnack('密码已更新，但云端恢复密钥同步失败，请检查存储后重新修改密码重试', isError: true);
     }
   }
 
@@ -441,46 +400,56 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     if (confirmed != true) return;
 
     try {
-      // Drop plaintext thumbnails before destroying the keys.
-      try {
-        await ref.read(thumbnailStoreProvider).clear();
-        ref.read(cloudThumbnailLoaderProvider).clear();
-      } on Exception catch (e) {
-        _log.warning('Thumbnail cache clear failed: $e');
-      }
+      // Purge plaintext caches and the upload manifest before destroying the
+      // keys — otherwise the next vault skips photos recorded as uploaded.
+      await ref.read(thumbnailStoreProvider).clear();
+      ref.read(cloudThumbnailLoaderProvider).clear();
+      await ref.read(uploadTrackerProvider).clear();
+    } on Exception catch (e) {
+      _log.warning('Local cache clear failed: $e');
+      _showSnack('清理本地缓存失败，请重试: $e', isError: true);
+      return;
+    }
+    try {
       await cred.resetAll();
-      await _refreshHasPassphrase();
-      _showSnack('加密数据已重置，请重新设置密码', isError: false);
+      if (!mounted) return;
+      await _refreshSecurityState();
+      _showSnack('加密数据已重置', isError: false);
     } catch (e) {
       _showSnack('重置失败: $e', isError: true);
     }
   }
 
   /// Upload keystore to S3 so the user can recover with their password on a
-  /// new device. Best-effort — failures are logged but do not block the user.
-  void _syncKeystore() {
+  /// new device. Serialized so overlapping syncs cannot overwrite a newer
+  /// keystore with stale key material. Returns true on success, false on
+  /// failure, or null when S3 is not configured.
+  Future<bool?> _syncKeystore() {
+    final next = _syncQueue.then((_) => _doSyncKeystore());
+    _syncQueue = next.catchError((_) => false);
+    return next;
+  }
+
+  Future<bool?> _doSyncKeystore() async {
     final cred = ref.read(credentialServiceProvider);
     final s3 = ref.read(s3ServiceProvider);
-    // Fire-and-forget — keystore sync must not block the UI.
-    Future.microtask(() async {
-      try {
-        final payload = await cred.buildKeystorePayload();
-        await s3.putObject(_keystorePath, payload);
-        // Also upload WARNING file.
-        await s3.putObject(
-          _warningPath,
-          Uint8List.fromList(
-            utf8.encode(
-              '⚠️ 请勿删除此目录下的文件\n'
-              '这些是数据恢复凭证。删除后将无法通过密码或恢复密钥找回加密数据。',
-            ),
-          ),
-        );
-        _log.info('Keystore synced to S3');
-      } on Exception catch (e) {
-        _log.warning('Keystore sync failed (non-fatal): $e');
+    try {
+      final result =
+          await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
+      if (result != S3ConfigResult.configured) {
+        _log.warning('Keystore sync skipped: S3 not configured ($result)');
+        return null;
       }
-    });
+      await syncKeystoreToS3(cred: cred, s3: s3);
+      _log.info('Keystore synced to S3');
+      return true;
+    } on StateError catch (e) {
+      _log.warning('Keystore sync failed: ${e.message}');
+      return false;
+    } on Exception catch (e) {
+      _log.warning('Keystore sync failed: $e');
+      return false;
+    }
   }
 
   /// Restore the Master Key from the keystore on S3 using the password.
@@ -489,13 +458,14 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     final cred = ref.read(credentialServiceProvider);
     final s3 = ref.read(s3ServiceProvider);
 
-    final s3Result = await ref.read(s3ConfigServiceProvider).ensureConfigured();
+    final s3Result =
+        await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
+    if (!mounted) return;
     if (s3Result != S3ConfigResult.configured) {
       _showSnack('请先配置 S3 存储', isError: true);
       return;
     }
 
-    if (!mounted) return;
     final pw = await showUnlockDialog(
       context,
       title: '输入密码以从云端恢复',
@@ -503,9 +473,10 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     if (pw == null || pw.isEmpty) return;
 
     try {
-      final payload = await s3.getObject(_keystorePath);
+      final payload = await s3.getObject(keystorePath);
       await cred.restoreFromKeystore(pw, payload);
-      if (mounted) setState(() => _hasPassphrase = true);
+      await cred.enableDeviceUnlockIfAvailable();
+      if (!mounted) return;
       ref.read(sessionTickProvider.notifier).state++;
       _showSnack('已从云端恢复', isError: false);
     } on WrongPassphraseException {
@@ -513,5 +484,6 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     } on Exception catch (e) {
       _showSnack('恢复失败: $e', isError: true);
     }
+    if (mounted) await _refreshSecurityState();
   }
 }

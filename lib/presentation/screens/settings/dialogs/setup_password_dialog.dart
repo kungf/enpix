@@ -138,7 +138,8 @@ class _SetupPasswordDialogState extends State<_SetupPasswordDialog> {
             ),
             const SizedBox(height: AppSpacing.sm),
             Text(
-              '⚠️ 请牢记此密码。忘记密码将无法解密照片，且无法恢复。',
+              '⚠️ 请牢记此密码。忘记密码且没有旧设备时，将无法恢复照片。'
+              '日常可用面容 ID 解锁，建议把密码存入密码管理器。',
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w500,

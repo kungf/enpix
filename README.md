@@ -7,7 +7,7 @@ Cross-platform photo archiving app with end-to-end encryption and S3-compatible 
 - **End-to-End Encryption**: Files encrypted on-device with XChaCha20-Poly1305 before upload. Backend never sees plaintext.
 - **S3 Backend**: Supports any S3-compatible storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, DigitalOcean Spaces, Wasabi).
 - **TTL Auto-Archiving**: Configurable time-based (e.g., photos older than 30 days) and size-based (e.g., when local > 100 GiB, archive oldest) triggers.
-- **Recovery Key**: A 256-bit recovery key wraps the master key so the vault can be restored if the device passphrase is lost.
+- **Frictionless Encryption**: A device key enables biometric unlock for daily use; the encryption password wraps the Master Key into an S3 keystore (`enpix/.sys/keystore`) for recovery and switching devices.
 - **Cross-Platform**: iOS, Android, macOS, Windows, Linux - single Flutter codebase.
 - **Zero-Knowledge**: Server has no access to files, filenames, or thumbnails. Everything is encrypted client-side.
 
@@ -57,18 +57,17 @@ Cross-platform photo archiving app with end-to-end encryption and S3-compatible 
 ### Encryption Scheme
 
 ```
-User Passphrase
+User Passphrase (recovery / new device)
      │ Argon2id (probe-tuned per device)
      ▼
-   KEK (256-bit) ── wrapped ──► Secure Storage (Keychain/Keystore)
-     │
-     │ unwrap when needed
-     ▼
-Per-file: random DEK ──► XChaCha20-Poly1305 ──► encrypted file -> S3
-           DEK wrapped by KEK ──► S3 object metadata (x-amz-meta-dek)
+   KEK (256-bit) ── wraps Master Key ──► enpix/.sys/keystore on S3
 
-Recovery: master key wrapped by a 256-bit recovery key (RK) -> S3,
-          restore the vault with the RK if the passphrase is lost.
+Device key (daily biometric unlock)
+     │ XChaCha20-Poly1305 wrap
+     ▼
+   Master Key ── wraps each per-file DEK (x-amz-meta-dek)
+
+Per-file: random DEK ──► XChaCha20-Poly1305 ──► encrypted file -> S3
 ```
 
 ## Tech Stack

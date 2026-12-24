@@ -1,10 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:logging/logging.dart';
 import 'biometric/biometric_service.dart';
 import 'crypto/crypto_service.dart';
 import 'crypto/credential_service.dart';
-import 'crypto/recovery_service.dart';
+import 'media/photo_permission_service.dart';
 import 'network/network_guard.dart';
+import 'onboarding/onboarding_service.dart';
 import 'settings/upload_settings_provider.dart';
 import 'storage/s3_service.dart';
 import 'upload/upload_tracker.dart';
@@ -25,21 +27,26 @@ final cryptoServiceProvider = Provider<CryptoService>((ref) => CryptoService());
 final deviceServiceProvider = Provider<DeviceService>((ref) => DeviceService());
 
 final credentialServiceProvider = Provider<CredentialService>((ref) {
+  // Vault keys must stay on this device (no iCloud/encrypted-backup
+  // migration) and prefer Android's encrypted storage with a clean reset on
+  // Keystore errors.
+  const storage = FlutterSecureStorage(
+    iOptions: IOSOptions(
+      accessibility: KeychainAccessibility.unlocked_this_device,
+    ),
+    aOptions: AndroidOptions(
+      encryptedSharedPreferences: true,
+      resetOnError: true,
+    ),
+  );
   return CredentialService(
     ref.watch(cryptoServiceProvider),
-    const FlutterSecureStorage(),
+    storage,
     biometric: LocalAuthBiometric(),
   );
 });
 
 final s3ServiceProvider = Provider<S3Service>((ref) => S3Service());
-
-final recoveryServiceProvider = Provider<RecoveryService>((ref) {
-  return RecoveryService(
-    ref.watch(cryptoServiceProvider),
-    ref.watch(s3ServiceProvider),
-  );
-});
 
 final uploadTrackerProvider = Provider<UploadTracker>((ref) => UploadTracker());
 
@@ -88,3 +95,30 @@ final sessionTickProvider = StateProvider<int>((ref) => 0);
 /// alive inside an IndexedStack, so sections holding derived state (like the
 /// thumbnail cache size) listen to this to refresh on entry.
 final settingsVisibleTickProvider = StateProvider<int>((ref) => 0);
+
+/// Persists whether the first-run onboarding has been completed.
+final onboardingServiceProvider = Provider<OnboardingService>((ref) {
+  return OnboardingService(const FlutterSecureStorage());
+});
+
+/// Requests photo-library access during onboarding (overridable in tests).
+final photoPermissionServiceProvider = Provider<PhotoPermissionService>((ref) {
+  return PhotoManagerPermissionService();
+});
+
+/// Starts the first full backup once onboarding completes.
+typedef BackupStarter = Future<void> Function();
+
+final backupStarterProvider = Provider<BackupStarter>((ref) {
+  final log = Logger('BackupStarter');
+  return () async {
+    final manager = ref.read(backupManagerProvider.notifier);
+    try {
+      await manager.startFull();
+    } catch (e, st) {
+      log.warning('Backup failed to start', e, st);
+      manager.stop();
+      manager.reset();
+    }
+  };
+});

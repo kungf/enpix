@@ -77,7 +77,14 @@ class EnpixSection extends StatelessWidget {
   List<Widget> _buildChildrenWithDividers(Color separatorColor) {
     final widgets = <Widget>[];
     for (var i = 0; i < children.length; i++) {
-      widgets.add(children[i]);
+      // Each child gets its own transparent Material so ListTiles paint ink
+      // splashes above the section card background without debug warnings.
+      widgets.add(
+        Material(
+          type: MaterialType.transparency,
+          child: children[i],
+        ),
+      );
       if (i < children.length - 1) {
         widgets.add(
           Padding(

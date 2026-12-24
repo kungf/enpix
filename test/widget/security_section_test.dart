@@ -14,6 +14,24 @@ import 'package:enpix/services/crypto/crypto_service.dart';
 
 class _FakeSecureStorage extends Mock implements FlutterSecureStorage {}
 
+/// Fast deterministic stand-in for key wrapping so widget tests don't depend
+/// on real async crypto under the fake clock.
+class _FakeCrypto extends CryptoService {
+  @override
+  Uint8List generateMasterKey() => Uint8List.fromList(List.filled(32, 9));
+
+  @override
+  Future<Uint8List> wrapKey(Uint8List key, Uint8List kek) async =>
+      Uint8List.fromList([...key, ...kek]);
+
+  @override
+  Future<Uint8List> unwrapKey(Uint8List wrapped, Uint8List kek) async =>
+      Uint8List.fromList(wrapped.sublist(0, 32));
+
+  @override
+  void secureFree(Uint8List b) {}
+}
+
 /// Backs the mock with a real map so reads return what was written,
 /// mimicking actual Keychain behavior.
 void main() {
@@ -22,9 +40,8 @@ void main() {
   late CredentialService cred;
   late ProviderContainer container;
 
-  /// Bypasses the real (slow) Argon2id crypto. Uses [restoreWithRecoveryKey]
-  /// to activate a session and a keychain backing map to control
-  /// [hasPassphrase] — no real key derivation needed.
+  /// Bypasses the real (slow) Argon2id crypto: activates a session holding
+  /// this Master Key directly.
   final dummyKey = Uint8List(32);
 
   setUp(() {
@@ -50,7 +67,7 @@ void main() {
     when(() => storage.delete(key: any(named: 'key'))).thenAnswer(
       (inv) async => backing.remove(inv.namedArguments[#key] as String),
     );
-    cred = CredentialService(CryptoService(), storage);
+    cred = CredentialService(_FakeCrypto(), storage);
 
     container = ProviderContainer(
       overrides: [
@@ -87,44 +104,45 @@ void main() {
         ),
       ),
     );
-    await tester.pump();
+    await tester.pumpAndSettle();
   }
 
   group('SecuritySection UI states', () {
     testWidgets(
-      'shows 未设置 when no passphrase is set',
+      'shows 未设置 when no unlock material exists',
       (tester) async {
         await pumpSecuritySection(tester);
 
         expect(find.text('未设置'), findsOneWidget);
         expect(find.text('设置'), findsOneWidget);
         expect(find.text('加密密码'), findsOneWidget);
-        // No recovery or reset options when passphrase is not set.
+        expect(find.text('从云端恢复'), findsOneWidget);
+        // No 24-word recovery key or legacy recovery options.
         expect(find.text('重置密码'), findsNothing);
+        expect(find.text('备份恢复密钥'), findsNothing);
+        expect(find.text('刷脸解锁'), findsNothing);
       },
     );
 
     testWidgets(
       'shows 已解锁 when passphrase is set and session is active',
       (tester) async {
-        // Activate session without real crypto.
-        cred.restoreWithRecoveryKey(dummyKey);
+        cred.restoreWithMasterKey(dummyKey);
         backing['has_passphrase'] = 'true';
 
         await pumpSecuritySection(tester);
 
-        // initState → _refreshHasPassphrase reads has_passphrase=true
-        // → _hasPassphrase = true, and cred.isSessionActive = true.
         expect(find.text('已解锁'), findsOneWidget);
         expect(find.text('修改'), findsOneWidget);
-        expect(find.text('备份恢复密钥'), findsOneWidget);
+        expect(find.text('备份恢复密钥'), findsNothing);
+        expect(find.text('重置密码'), findsNothing);
       },
     );
 
     testWidgets(
       'shows 已设置 · 未解锁 when passphrase exists but session inactive',
       (tester) async {
-        cred.restoreWithRecoveryKey(dummyKey);
+        cred.restoreWithMasterKey(dummyKey);
         backing['has_passphrase'] = 'true';
         cred.endSession();
 
@@ -132,7 +150,50 @@ void main() {
 
         expect(find.text('已设置 · 未解锁'), findsOneWidget);
         expect(find.text('解锁'), findsOneWidget);
-        expect(find.text('重置密码'), findsOneWidget);
+        expect(find.text('重置密码'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'device-key session without password offers 设置 under 未设置',
+      (tester) async {
+        await cred.setupDeviceKey();
+
+        await pumpSecuritySection(tester);
+
+        expect(find.text('未设置'), findsOneWidget);
+        expect(find.text('设置'), findsOneWidget);
+        expect(find.text('刷脸解锁'), findsOneWidget);
+        expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+      },
+    );
+
+    testWidgets(
+      'inactive device-key-only state offers 从云端恢复',
+      (tester) async {
+        await cred.setupDeviceKey();
+        cred.endSession();
+
+        await pumpSecuritySection(tester);
+
+        expect(find.text('从云端恢复'), findsOneWidget);
+        expect(find.text('恢复'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'inactive passphrase + device key offers both unlock actions',
+      (tester) async {
+        backing['has_passphrase'] = 'true';
+        cred.restoreWithMasterKey(dummyKey);
+        await cred.enableDeviceUnlock();
+        cred.endSession();
+
+        await pumpSecuritySection(tester);
+
+        expect(find.text('已设置 · 未解锁'), findsOneWidget);
+        expect(find.widgetWithText(TextButton, '刷脸解锁'), findsOneWidget);
+        expect(find.widgetWithText(TextButton, '解锁'), findsOneWidget);
       },
     );
   });
@@ -141,101 +202,92 @@ void main() {
     testWidgets(
       'UI shows 已解锁 after session tick rebuild with active session',
       (tester) async {
-        // First pump: no passphrase — shows "未设置".
+        // First pump: no key material — shows "未设置".
         await pumpSecuritySection(tester);
         expect(find.text('未设置'), findsOneWidget);
 
-        // Simulate what _setupPassphrase now does after the fix:
-        // 1. activate session, 2. set _hasPassphrase, 3. tick rebuild.
-        cred.restoreWithRecoveryKey(dummyKey);
+        cred.restoreWithMasterKey(dummyKey);
         backing['has_passphrase'] = 'true';
         container.read(sessionTickProvider.notifier).state++;
 
-        // Rebuild — should immediately show "已解锁", not "未设置".
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(find.text('已解锁'), findsOneWidget);
         expect(find.text('未设置'), findsNothing);
       },
     );
   });
 
-  group('state after autoUnlock', () {
+  group('device-key unlock toggle', () {
     testWidgets(
-      'active session renders 已解锁 regardless of _hasPassphrase',
-      (tester) async {
-        cred.restoreWithRecoveryKey(dummyKey);
-        // Deliberately DON'T set backing['has_passphrase'] —
-        // _hasPassphrase starts false but isActive is true, so the UI
-        // should still show "已解锁" (isActive has priority).
-        expect(cred.isSessionActive, isTrue);
-
-        await pumpSecuritySection(tester);
-
-        // Subtitle logic: isActive → '已解锁'.
-        expect(find.text('已解锁'), findsOneWidget);
-        expect(find.text('未设置'), findsNothing);
-      },
-    );
-  });
-
-  group('auto-unlock toggle', () {
-    testWidgets(
-      'hidden when no passphrase is set',
+      'hidden when no unlock material exists',
       (tester) async {
         await pumpSecuritySection(tester);
 
-        expect(find.text('自动解锁'), findsNothing);
+        expect(find.text('刷脸解锁'), findsNothing);
         expect(find.byType(Switch), findsNothing);
       },
     );
 
     testWidgets(
-      'enabling shows risk dialog and persists restore material',
+      'enabling shows risk dialog and persists device key material',
       (tester) async {
-        // Bypass real crypto — enableAutoUnlock only needs a session KEK
-        // (Argon2id derivation hangs under the testWidgets fake clock).
-        cred.startSession(dummyKey);
+        cred.restoreWithMasterKey(dummyKey);
         backing['has_passphrase'] = 'true';
         await pumpSecuritySection(tester);
 
-        expect(find.text('自动解锁'), findsOneWidget);
+        expect(find.text('刷脸解锁'), findsOneWidget);
         expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
 
         await tester.tap(find.byType(Switch));
         await tester.pump();
 
-        // Risk confirmation before weakening the security posture.
-        expect(find.text('开启自动解锁？'), findsOneWidget);
-        expect(
-          find.textContaining('能解锁你手机的人'),
-          findsOneWidget,
-        );
+        // Risk confirmation before enabling biometric unlock.
+        expect(find.text('开启刷脸解锁？'), findsOneWidget);
+        expect(find.textContaining('能解锁你手机的人'), findsOneWidget);
 
         await tester.tap(find.text('开启'));
         await tester.pumpAndSettle();
 
-        expect(backing['auto_unlock_enabled'], 'true');
-        expect(backing.containsKey('wrapped_kek_v1'), isTrue);
+        expect(backing['device_unlock_enabled'], 'true');
+        expect(backing.containsKey('device_kek_v1'), isTrue);
+        expect(backing.containsKey('device_wrapped_master_key_v1'), isTrue);
         expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
       },
     );
 
     testWidgets(
-      'disabling clears stored restore material',
+      'disabling clears stored device key material',
       (tester) async {
-        cred.startSession(dummyKey);
+        cred.restoreWithMasterKey(dummyKey);
         backing['has_passphrase'] = 'true';
-        await cred.enableAutoUnlock();
+        await cred.enableDeviceUnlock();
         await pumpSecuritySection(tester);
 
         // Turning off needs no confirmation dialog.
         await tester.tap(find.byType(Switch));
         await tester.pumpAndSettle();
 
-        expect(backing['auto_unlock_enabled'], 'false');
-        expect(backing.containsKey('wrapped_kek_v1'), isFalse);
-        expect(backing.containsKey('saved_passphrase'), isFalse);
+        expect(backing['device_unlock_enabled'], 'false');
+        expect(backing.containsKey('device_kek_v1'), isFalse);
+        expect(backing.containsKey('device_wrapped_master_key_v1'), isFalse);
         expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+      },
+    );
+
+    testWidgets(
+      'disabling without a password fallback shows an error and keeps the key',
+      (tester) async {
+        cred.restoreWithMasterKey(dummyKey);
+        await cred.enableDeviceUnlock();
+        await pumpSecuritySection(tester);
+        expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+
+        await tester.tap(find.byType(Switch));
+        await tester.pumpAndSettle();
+
+        expect(find.text('请先设置加密密码，再关闭刷脸解锁'), findsOneWidget);
+        expect(backing.containsKey('device_kek_v1'), isTrue);
+        expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
       },
     );
   });

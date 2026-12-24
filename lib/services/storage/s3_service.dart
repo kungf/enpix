@@ -59,6 +59,14 @@ class S3Service {
 
   bool get isConfigured => _config != null;
 
+  /// Clear the in-memory configuration. Used to roll back a failed
+  /// connection test without touching saved Keychain settings.
+  void reset() {
+    _config = null;
+    _pathPrefix = null;
+    _deviceId = null;
+  }
+
   /// Whether an error from an S3 HTTP call is worth retrying.
   ///
   /// Retryable: network-level failures with no response (DNS, TCP,
@@ -301,6 +309,23 @@ class S3Service {
     } on DioException catch (e) {
       final status = e.response?.statusCode;
       if (status == 404 || status == 403) return false;
+      throw StorageException(message: 'HEAD failed: $key — $e', cause: e);
+    }
+  }
+
+  /// Like [objectExists], but only a 404 means "not found". A 403 (unknown
+  /// whether the object exists) or other failure throws, so callers that must
+  /// not overwrite existing data can refuse instead of guessing.
+  Future<bool> objectExistsStrict(String key) async {
+    _ensureConfigured();
+    try {
+      final path = '/${_config!.bucketName}/$key';
+      await _dio.head(path, options: _signedOptions('HEAD', path));
+      return true;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) return false;
+      throw StorageException(message: 'HEAD failed: $key — $e', cause: e);
+    } on Exception catch (e) {
       throw StorageException(message: 'HEAD failed: $key — $e', cause: e);
     }
   }

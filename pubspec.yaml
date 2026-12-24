@@ -20,9 +20,6 @@ dependencies:
   # Cryptography — pure Dart
   cryptography: ^2.7.0
 
-  # BIP-39 mnemonic for recovery key
-  bip39: ^1.0.6
-
   # HTTP / S3 client
   dio: ^5.4.0
 

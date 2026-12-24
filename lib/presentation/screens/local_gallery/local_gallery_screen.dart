@@ -153,23 +153,23 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
 
   // ── Setup check ──
 
-  /// Check that S3 credentials and passphrase are configured.
-  /// If not, show a reminder dialog directing to Settings.
+  /// Check that S3 credentials and unlock material (device key or password)
+  /// are configured. If not, show a reminder dialog directing to Settings.
   /// Returns true when ready.
   Future<bool> _ensureSetup() async {
     final cred = ref.read(credentialServiceProvider);
-    final hasPassphrase = await cred.hasPassphrase();
+    final hasUnlockMaterial = await cred.hasUnlockMaterial();
     final hasCreds = (await cred.loadS3Credentials()) != null;
     final hasEndpoint = (await cred.getS3Endpoint())?.isNotEmpty ?? false;
     final hasBucket = (await cred.getS3Bucket())?.isNotEmpty ?? false;
 
-    if (hasPassphrase && hasEndpoint && hasBucket && hasCreds) return true;
+    if (hasUnlockMaterial && hasEndpoint && hasBucket && hasCreds) return true;
 
     if (!mounted) return false;
 
     // Build a message describing what's missing.
     final missingItems = <String>[];
-    if (!hasPassphrase) missingItems.add('加密密码');
+    if (!hasUnlockMaterial) missingItems.add('加密密码');
     if (!hasEndpoint || !hasBucket || !hasCreds) missingItems.add('S3 存储');
     final missingDesc = missingItems.join(' 和 ');
 
@@ -213,11 +213,29 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
 
   // ── Backup actions ──
 
-  /// Ensure the encryption session is active, prompting the user to unlock
-  /// with their passphrase when needed. Returns true when ready to upload.
+  /// Ensure the encryption session is active, unlocking via biometrics
+  /// (device key) or the encryption password when needed. Returns true when
+  /// ready to upload.
   Future<bool> _ensureSession() async {
     final credService = ref.read(credentialServiceProvider);
     if (credService.isSessionActive) return true;
+
+    // Device-key path: passwordless users (and anyone with biometric unlock)
+    // restore the session with a biometric prompt.
+    if (await credService.hasDeviceKey()) {
+      if (await credService.autoUnlock()) {
+        ref.read(sessionTickProvider.notifier).state++;
+        return true;
+      }
+      if (!await credService.hasPassphrase()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('刷脸解锁未完成，请重试')),
+          );
+        }
+        return false;
+      }
+    }
 
     if (!await credService.hasPassphrase()) {
       if (mounted) {
@@ -244,6 +262,8 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
         );
         return false;
       }
+      await credService.enableDeviceUnlockIfNeverConfigured();
+      if (!mounted) return false;
       ref.read(sessionTickProvider.notifier).state++;
       return true;
     } on WrongPassphraseException {
@@ -512,10 +532,10 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
       return EnpixEmptyState(
         icon: Icons.photo_library_outlined,
         title: '需要照片访问权限',
-        subtitle: '请在设置中允许 Enpix 访问照片',
+        subtitle: '请在系统设置中允许 Enpix 访问照片',
         action: FilledButton(
-          onPressed: _requestPermission,
-          child: const Text('授权'),
+          onPressed: () => PhotoManager.openSetting(),
+          child: const Text('去系统设置'),
         ),
       );
     }

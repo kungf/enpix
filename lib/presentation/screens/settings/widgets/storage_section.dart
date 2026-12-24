@@ -5,6 +5,7 @@ import 'package:enpix/core/theme/app_spacing.dart';
 import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/domain/entities/storage_config.dart';
 import 'package:enpix/services/providers.dart';
+import 'package:enpix/services/storage/s3_config_service.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_section.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_progress.dart';
 
@@ -191,6 +192,9 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
     }
     try {
       await cred.saveS3Credentials(ak, sk);
+      // Apply the new bucket/credentials to the shared client so subsequent
+      // restore/sync calls use them (ensureConfigured is otherwise cached).
+      await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(

@@ -49,7 +49,7 @@ void main() {
     );
     cred = CredentialService(CryptoService(), storage);
     // Restore-path activation: session holds a master key, no Argon2 cost.
-    cred.restoreWithRecoveryKey(Uint8List(32));
+    cred.restoreWithMasterKey(Uint8List(32));
 
     fakeNow = DateTime(2026, 1, 1, 10);
     lockedCount = 0;

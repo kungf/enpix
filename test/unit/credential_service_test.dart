@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -27,6 +28,32 @@ class _FakeBiometric implements BiometricAuth {
     authCalls++;
     return authResult;
   }
+}
+
+/// Create a storage mock backed by [backing] for isolated vault instances.
+_FakeSecureStorage _stubStorage(Map<String, String> backing) {
+  final storage = _FakeSecureStorage();
+  when(() => storage.read(key: any(named: 'key'))).thenAnswer(
+    (inv) async => backing[inv.namedArguments[#key] as String],
+  );
+  when(
+    () => storage.write(
+      key: any(named: 'key'),
+      value: any(named: 'value'),
+    ),
+  ).thenAnswer((inv) async {
+    final key = inv.namedArguments[#key] as String;
+    final value = inv.namedArguments[#value] as String?;
+    if (value == null) {
+      backing.remove(key);
+    } else {
+      backing[key] = value;
+    }
+  });
+  when(() => storage.delete(key: any(named: 'key'))).thenAnswer(
+    (inv) async => backing.remove(inv.namedArguments[#key] as String),
+  );
+  return storage;
 }
 
 /// Backs the mock with a real map so reads return what was written,
@@ -119,7 +146,7 @@ void main() {
         final mk = Uint8List.fromList(cred.sessionMasterKey!);
         cred.endSession();
 
-        cred.restoreWithRecoveryKey(Uint8List.fromList(mk));
+        cred.restoreWithMasterKey(Uint8List.fromList(mk));
         await cred.resetPassphrase('brand new password 2');
 
         expect(await cred.getPathPrefix(), equals(before));
@@ -128,7 +155,7 @@ void main() {
     );
   });
 
-  group('resetPassphrase (recovery flow)', () {
+  group('resetPassphrase (active session)', () {
     test(
       'preserves master key; new password unlocks, old one is rejected',
       () async {
@@ -137,8 +164,8 @@ void main() {
         final mk = Uint8List.fromList(cred.sessionMasterKey!);
         cred.endSession();
 
-        // Simulate recovery-key restore, then reset the password.
-        cred.restoreWithRecoveryKey(Uint8List.fromList(mk));
+        // Simulate a restored Master Key session, then reset the password.
+        cred.restoreWithMasterKey(Uint8List.fromList(mk));
         await cred.resetPassphrase('brand new password 2');
 
         expect(cred.isSessionActive, isTrue);
@@ -165,7 +192,7 @@ void main() {
         final mk = Uint8List.fromList(cred.sessionMasterKey!);
         cred.endSession();
 
-        cred.restoreWithRecoveryKey(Uint8List.fromList(mk));
+        cred.restoreWithMasterKey(Uint8List.fromList(mk));
         await cred.resetPassphrase('brand new password 2');
         cred.endSession();
 
@@ -364,6 +391,380 @@ void main() {
         expect(bio.authCalls, 0);
       },
       timeout: slow,
+    );
+  });
+
+  group('device-key unlock', () {
+    test(
+      'setupDeviceKey activates a session and hasUnlockMaterial',
+      () async {
+        await cred.setupDeviceKey();
+
+        expect(cred.isSessionActive, isTrue);
+        expect(cred.sessionMasterKey, isNotNull);
+        expect(await cred.hasDeviceKey(), isTrue);
+        expect(await cred.hasUnlockMaterial(), isTrue);
+        expect(await cred.hasPassphrase(), isFalse);
+        expect(await cred.isDeviceUnlockEnabled(), isTrue);
+      },
+    );
+
+    test(
+      'autoUnlock restores the session with biometrics',
+      () async {
+        final bio = _FakeBiometric();
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        await gated.setupDeviceKey();
+        final mk = Uint8List.fromList(gated.sessionMasterKey!);
+        gated.endSession();
+
+        expect(await gated.autoUnlock(), isTrue);
+        expect(gated.isSessionActive, isTrue);
+        expect(gated.sessionMasterKey, equals(mk));
+        expect(bio.authCalls, 1);
+      },
+    );
+
+    test(
+      'biometric gate blocks device unlock; materials survive for retry',
+      () async {
+        final bio = _FakeBiometric(authResult: false);
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        await gated.setupDeviceKey();
+        gated.endSession();
+
+        expect(await gated.autoUnlock(), isFalse);
+        expect(gated.isSessionActive, isFalse);
+        expect(bio.authCalls, 1);
+        expect(backing.containsKey('device_kek_v1'), isTrue);
+
+        bio.authResult = true;
+        expect(await gated.autoUnlock(), isTrue);
+        expect(gated.isSessionActive, isTrue);
+        expect(bio.authCalls, 2);
+      },
+    );
+
+    test(
+      'does not fail open when biometrics are unavailable',
+      () async {
+        final bio = _FakeBiometric(available: false);
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        await gated.setupDeviceKey();
+        gated.endSession();
+
+        expect(await gated.autoUnlock(), isFalse);
+        expect(gated.isSessionActive, isFalse);
+        expect(bio.authCalls, 0);
+      },
+    );
+
+    test(
+      'enabling device unlock clears legacy auto-unlock and fails closed without biometrics',
+      () async {
+        final bio = _FakeBiometric();
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        backing['auto_unlock_enabled'] = 'true';
+        await gated.setupPassphrase('correct horse battery staple');
+        expect(backing.containsKey('saved_passphrase'), isTrue);
+        await gated.enableDeviceUnlock();
+        expect(backing['auto_unlock_enabled'], 'false');
+        expect(backing.containsKey('saved_passphrase'), isFalse);
+        expect(backing.containsKey('wrapped_kek_v1'), isFalse);
+        final mk = Uint8List.fromList(gated.sessionMasterKey!);
+        gated.endSession();
+
+        bio.available = false;
+        expect(await gated.autoUnlock(), isFalse);
+        expect(gated.isSessionActive, isFalse);
+
+        // With biometrics available the device key still unlocks.
+        bio.available = true;
+        expect(await gated.autoUnlock(), isTrue);
+        expect(gated.sessionMasterKey, equals(mk));
+      },
+      timeout: slow,
+    );
+
+    test(
+      'disableDeviceUnlock leaves no silent legacy auto-unlock fallback',
+      () async {
+        final bio = _FakeBiometric();
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        backing['auto_unlock_enabled'] = 'true';
+        await gated.setupPassphrase('correct horse battery staple');
+        await gated.enableDeviceUnlock();
+        await gated.disableDeviceUnlock();
+
+        expect(await gated.isAutoUnlockEnabled(), isFalse);
+        expect(backing.containsKey('saved_passphrase'), isFalse);
+        gated.endSession();
+        bio.available = false;
+        expect(await gated.autoUnlock(), isFalse);
+        expect(gated.isSessionActive, isFalse);
+      },
+      timeout: slow,
+    );
+
+    test('autoUnlock degrades cleanly when secure storage reads fail',
+        () async {
+      final failing = _FakeSecureStorage();
+      when(
+        () => failing.read(key: any(named: 'key')),
+      ).thenThrow(Exception('keystore invalidated'));
+      final gated = CredentialService(
+        CryptoService(),
+        failing,
+        biometric: _FakeBiometric(),
+      );
+
+      expect(await gated.autoUnlock(), isFalse);
+      expect(await gated.hasPassphrase(), isFalse);
+      expect(await gated.hasDeviceKey(), isFalse);
+      expect(await gated.hasVaultMaterial(), isFalse);
+    });
+
+    test(
+      'enableDeviceUnlock throws when biometrics are unavailable',
+      () async {
+        final bio = _FakeBiometric(available: false);
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        await gated.setupDeviceKey();
+        await expectLater(gated.enableDeviceUnlock(), throwsStateError);
+      },
+    );
+
+    test(
+      'setupPassphrase is rejected when a passphrase already exists',
+      () async {
+        backing['has_passphrase'] = 'true';
+        await expectLater(
+          cred.setupPassphrase('whatever password 1'),
+          throwsStateError,
+        );
+      },
+    );
+
+    test(
+      'disableDeviceUnlock requires a passphrase fallback',
+      () async {
+        await cred.setupDeviceKey();
+        await expectLater(cred.disableDeviceUnlock(), throwsStateError);
+        expect(await cred.hasDeviceKey(), isTrue);
+      },
+    );
+
+    test(
+      'setupPassphrase is rejected when a device key exists',
+      () async {
+        await cred.setupDeviceKey();
+        await expectLater(
+          cred.setupPassphrase('whatever password 1'),
+          throwsStateError,
+        );
+      },
+    );
+
+    test(
+      'enableDeviceUnlock wraps existing session key; disable clears it',
+      () async {
+        final bio = _FakeBiometric();
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        await gated.setupPassphrase('correct horse battery staple');
+        final mk = Uint8List.fromList(gated.sessionMasterKey!);
+        await gated.enableDeviceUnlock();
+        expect(backing.containsKey('device_kek_v1'), isTrue);
+
+        gated.endSession();
+        expect(await gated.autoUnlock(), isTrue);
+        expect(gated.sessionMasterKey, equals(mk));
+
+        await gated.disableDeviceUnlock();
+        expect(await gated.hasDeviceKey(), isFalse);
+        expect(backing.containsKey('device_kek_v1'), isFalse);
+        expect(await gated.isDeviceUnlockEnabled(), isFalse);
+
+        gated.endSession();
+        expect(await gated.autoUnlock(), isFalse);
+        await gated.unlockWithPassphrase('correct horse battery staple');
+        expect(gated.sessionMasterKey, equals(mk));
+      },
+      timeout: slow,
+    );
+
+    test(
+      'enableDeviceUnlockIfNeverConfigured creates once, respects opt-out',
+      () async {
+        // Legacy opted-in user (auto-unlock enabled before device keys).
+        backing['auto_unlock_enabled'] = 'true';
+        await cred.setupPassphrase('correct horse battery staple');
+        await cred.enableDeviceUnlockIfNeverConfigured();
+        expect(await cred.hasDeviceKey(), isTrue);
+
+        await cred.disableDeviceUnlock();
+        await cred.enableDeviceUnlockIfNeverConfigured();
+        expect(await cred.hasDeviceKey(), isFalse);
+      },
+      timeout: slow,
+    );
+
+    test(
+      'enableDeviceUnlockIfNeverConfigured respects legacy opt-out',
+      () async {
+        backing['auto_unlock_enabled'] = 'false';
+        await cred.setupPassphrase('correct horse battery staple');
+        await cred.enableDeviceUnlockIfNeverConfigured();
+        expect(await cred.hasDeviceKey(), isFalse);
+      },
+      timeout: slow,
+    );
+
+    test(
+      'enableDeviceUnlockIfNeverConfigured skips fresh setups without legacy flag',
+      () async {
+        await cred.setupPassphrase('correct horse battery staple');
+        await cred.enableDeviceUnlockIfNeverConfigured();
+        expect(await cred.hasDeviceKey(), isFalse);
+      },
+      timeout: slow,
+    );
+
+    test(
+      'restoreFromKeystore drops stale device key and restores the new Master Key',
+      () async {
+        final bio = _FakeBiometric();
+        final gated =
+            CredentialService(CryptoService(), storage, biometric: bio);
+        await gated.setupDeviceKey();
+        expect(await gated.hasDeviceKey(), isTrue);
+
+        // Build a keystore from a different vault.
+        final sourceBacking = <String, String>{};
+        final source = CredentialService(
+          CryptoService(),
+          _stubStorage(sourceBacking),
+        );
+        await source.setupPassphrase('source password 1');
+        final newMk = Uint8List.fromList(source.sessionMasterKey!);
+        final payload = await source.buildKeystorePayload();
+
+        await gated.restoreFromKeystore('source password 1', payload);
+
+        expect(gated.sessionMasterKey, equals(newMk));
+        expect(await gated.hasDeviceKey(), isFalse);
+        expect(backing.containsKey('device_kek_v1'), isFalse);
+
+        await gated.enableDeviceUnlockIfAvailable();
+        expect(await gated.hasDeviceKey(), isTrue);
+        gated.endSession();
+        expect(await gated.autoUnlock(), isTrue);
+        expect(gated.sessionMasterKey, equals(newMk));
+      },
+      timeout: slow,
+    );
+
+    group('restoreFromKeystore payload validation', () {
+      Uint8List payload(Map<String, Object?> json) =>
+          Uint8List.fromList(utf8.encode(jsonEncode(json)));
+
+      final valid = <String, Object?>{
+        'v': 1,
+        'salt': CryptoService.b64Encode(Uint8List(16)),
+        'wrapped_master_key': CryptoService.b64Encode(Uint8List(72)),
+        'argon2_memory': 32,
+        'argon2_ops': 1,
+      };
+
+      test('rejects unsupported version', () async {
+        final m = Map<String, Object?>.from(valid)..['v'] = 2;
+        await expectLater(
+          cred.restoreFromKeystore('pw', payload(m)),
+          throwsA(isA<StorageException>()),
+        );
+      });
+
+      test('rejects missing or out-of-range Argon2 params', () async {
+        final missingOps = Map<String, Object?>.from(valid)
+          ..remove('argon2_ops');
+        await expectLater(
+          cred.restoreFromKeystore('pw', payload(missingOps)),
+          throwsA(isA<StorageException>()),
+        );
+        final huge = Map<String, Object?>.from(valid)
+          ..['argon2_memory'] = 1 << 40;
+        await expectLater(
+          cred.restoreFromKeystore('pw', payload(huge)),
+          throwsA(isA<StorageException>()),
+        );
+        final negativeOps = Map<String, Object?>.from(valid)
+          ..['argon2_ops'] = -1;
+        await expectLater(
+          cred.restoreFromKeystore('pw', payload(negativeOps)),
+          throwsA(isA<StorageException>()),
+        );
+      });
+
+      test('rejects wrong types, short wrapped key, and bad JSON', () async {
+        final wrongType = Map<String, Object?>.from(valid)..['salt'] = 42;
+        await expectLater(
+          cred.restoreFromKeystore('pw', payload(wrongType)),
+          throwsA(isA<StorageException>()),
+        );
+        final shortKey = Map<String, Object?>.from(valid)
+          ..['wrapped_master_key'] = CryptoService.b64Encode(Uint8List(16));
+        await expectLater(
+          cred.restoreFromKeystore('pw', payload(shortKey)),
+          throwsA(isA<StorageException>()),
+        );
+        await expectLater(
+          cred.restoreFromKeystore('pw', Uint8List.fromList([1, 2, 3])),
+          throwsA(isA<StorageException>()),
+        );
+      });
+    });
+
+    test(
+      'setting a password on a device-key session preserves the Master Key',
+      () async {
+        await cred.setupDeviceKey();
+        final mk = Uint8List.fromList(cred.sessionMasterKey!);
+
+        await cred.resetPassphrase('brand new password 2');
+
+        expect(cred.isSessionActive, isTrue);
+        expect(cred.sessionMasterKey, equals(mk));
+        expect(await cred.hasPassphrase(), isTrue);
+        expect(await cred.hasDeviceKey(), isTrue);
+
+        cred.endSession();
+        await cred.unlockWithPassphrase('brand new password 2');
+        expect(cred.sessionMasterKey, equals(mk));
+      },
+      timeout: slow,
+    );
+
+    test(
+      'resetAll clears device-key material and pending sync marker',
+      () async {
+        await cred.setupDeviceKey();
+        await cred.markKeystoreSyncPending();
+        expect(await cred.isKeystoreSyncPending(), isTrue);
+
+        await cred.resetAll();
+
+        expect(await cred.hasDeviceKey(), isFalse);
+        expect(await cred.hasUnlockMaterial(), isFalse);
+        expect(backing.containsKey('device_kek_v1'), isFalse);
+        expect(backing.containsKey('device_wrapped_master_key_v1'), isFalse);
+        expect(await cred.isKeystoreSyncPending(), isFalse);
+      },
     );
   });
 }
