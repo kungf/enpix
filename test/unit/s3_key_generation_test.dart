@@ -165,4 +165,38 @@ void main() {
       expect(key, isNot(contains('///')));
     });
   });
+
+  group('S3Service.keySetsFor', () {
+    test('returns current then legacy device prefixes with correlated keys',
+        () {
+      const current = '3f0c2a4e-9b1d-4c7a-8e2f-1234567890ab';
+      final s3 = S3Service()
+        ..setDeviceId(current)
+        ..setLegacyDeviceIds(const [deviceId, 'other']);
+      final sets = s3.keySetsFor(fileId, createdAt);
+      expect(sets.map((s) => s.deviceId), [current, deviceId, 'other']);
+      expect(
+        sets.first.originalKey,
+        'enpix/$current/files/20260727/$fileId.enc',
+      );
+      expect(
+        sets.first.thumbnailKey,
+        'enpix/$current/thumbs/20260727/${fileId}_thumb.enc',
+      );
+      expect(
+        sets.first.previewKey,
+        'enpix/$current/previews/20260727/${fileId}_preview.enc',
+      );
+      expect(sets[1].originalKey, 'enpix/$deviceId/files/20260727/$fileId.enc');
+    });
+
+    test('dedupes the current prefix and repeated legacy prefixes', () {
+      const current = '3f0c2a4e-9b1d-4c7a-8e2f-1234567890ab';
+      final s3 = S3Service()
+        ..setDeviceId(current)
+        ..setLegacyDeviceIds([current, deviceId, deviceId]);
+      final sets = s3.keySetsFor(fileId, createdAt);
+      expect(sets.map((s) => s.deviceId), [current, deviceId]);
+    });
+  });
 }

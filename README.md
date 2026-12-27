@@ -9,7 +9,7 @@ Cross-platform photo archiving app with end-to-end encryption and S3-compatible 
 - **TTL Auto-Archiving**: Configurable time-based (e.g., photos older than 30 days) and size-based (e.g., when local > 100 GiB, archive oldest) triggers.
 - **Frictionless Encryption**: A device key enables biometric unlock for daily use; the encryption password wraps the Master Key into an S3 keystore (`enpix/.sys/keystore`) for recovery and switching devices.
 - **Cross-Platform**: iOS, Android, macOS, Windows, Linux - single Flutter codebase.
-- **Zero-Knowledge**: Server has no access to files, filenames, or thumbnails. Everything is encrypted client-side.
+- **Zero-Knowledge**: New uploads encrypt files, filenames, media metadata, thumbnails, and error reports client-side. S3 only sees opaque ciphertext, content hashes, object sizes, capture dates, random device prefixes, and the existence of separate preview objects. Legacy objects uploaded by older versions keep their old plaintext metadata, device-name prefixes, and any earlier plaintext error reports until deleted or re-uploaded.
 
 ## Architecture
 
@@ -68,6 +68,10 @@ Device key (daily biometric unlock)
    Master Key ── wraps each per-file DEK (x-amz-meta-dek)
 
 Per-file: random DEK ──► XChaCha20-Poly1305 ──► encrypted file -> S3
+                     └──► XChaCha20-Poly1305 ──► encrypted metadata (x-amz-meta-encmeta)
+Object paths: random device UUID (legacy device-name prefixes remain readable)
+Error reports: uploaded only on explicit request, encrypted with a wrapped DEK (no shipped reader)
+Wrapped DEKs carry an authenticated v2 marker so stripping encmeta cannot downgrade metadata
 ```
 
 ## Tech Stack

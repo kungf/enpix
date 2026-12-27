@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:image/image.dart' as img;
 import 'package:logging/logging.dart';
 import '../crypto/crypto_service.dart';
+import '../crypto/media_key_envelope.dart';
+import '../crypto/media_metadata.dart';
 import '../storage/s3_service.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/utils/retry.dart';
@@ -65,8 +67,10 @@ class UploadService {
   final Logger _log = Logger('UploadService');
   final CryptoService _crypto;
   final S3Service _s3;
+  final MediaMetadataCodec _metadataCodec;
 
-  UploadService(this._crypto, this._s3);
+  UploadService(this._crypto, this._s3)
+      : _metadataCodec = MediaMetadataCodec(_crypto);
 
   /// Full upload pipeline: encrypt → upload to S3 with metadata.
   /// Also generates, encrypts, and uploads a thumbnail and optional preview.
@@ -96,9 +100,8 @@ class UploadService {
     // 1. Hash original → use as fileId (content-addressable key).
     final hash = await _crypto.hash(plaintext);
     final hashHex = CryptoService.b64Encode(hash);
-    final key = _s3.makeKey(hashHex, createdAt);
-    final thumbKey = _s3.makeThumbKey(hashHex, createdAt);
-    final previewKey = _s3.makePreviewKey(hashHex, createdAt);
+    final keySets = _s3.keySetsFor(hashHex, createdAt);
+    final currentKeys = keySets.first;
     final preview =
         previewBytes != null && previewBytes.isNotEmpty ? previewBytes : null;
     final needsPreview = requiresJpegPreview(
@@ -108,16 +111,28 @@ class UploadService {
       isVideo: isVideo,
     );
 
-    // 2. Check remote existence.
+    // 2. Check remote existence across the current device prefix and legacy
+    // prefixes so rotating to a random UUID does not re-upload old objects.
+    // The first matching prefix supplies all derived keys.
     var remoteExists = false;
-    try {
-      remoteExists = await _s3.objectExists(key);
-    } on Exception catch (e) {
-      _log.warning('Remote check failed (non-fatal, will upload): $e');
+    var remoteKeys = currentKeys;
+    for (final candidate in keySets) {
+      try {
+        if (await _s3.objectExists(candidate.originalKey)) {
+          remoteExists = true;
+          remoteKeys = candidate;
+          break;
+        }
+      } on Exception catch (e) {
+        _log.warning(
+          'Remote check failed (${candidate.originalKey}, non-fatal): $e',
+        );
+      }
+      if (isCancelled()) throw const UploadCancelledException();
     }
-    if (isCancelled()) throw const UploadCancelledException();
 
     if (remoteExists) {
+      final key = remoteKeys.originalKey;
       _log.info('Remote exists, checking derived objects: $key');
       var meta = const <String, String>{};
       try {
@@ -128,8 +143,8 @@ class UploadService {
       return _repairExisting(
         key: key,
         hashHex: hashHex,
-        thumbKey: thumbKey,
-        previewKey: previewKey,
+        thumbKey: remoteKeys.thumbnailKey,
+        previewKey: remoteKeys.previewKey,
         remoteMeta: meta,
         plaintext: plaintext,
         thumbnailBytes: thumbnailBytes,
@@ -144,9 +159,9 @@ class UploadService {
     }
 
     return _uploadFresh(
-      key: key,
-      thumbKey: thumbKey,
-      previewKey: previewKey,
+      key: currentKeys.originalKey,
+      thumbKey: currentKeys.thumbnailKey,
+      previewKey: currentKeys.previewKey,
       hashHex: hashHex,
       plaintext: plaintext,
       thumbnailBytes: thumbnailBytes,
@@ -190,10 +205,25 @@ class UploadService {
     Uint8List wrappedDek;
     Uint8List? encryptedPreview;
     String? previewHashHex;
+    late final String encryptedMetadata;
     try {
       encrypted = await _crypto.encrypt(plaintext, dek, nonce);
       if (isCancelled()) throw const UploadCancelledException();
-      wrappedDek = await _crypto.wrapKey(dek, masterKey);
+      wrappedDek = await wrapMediaDek(_crypto, dek, masterKey);
+      try {
+        encryptedMetadata = await _metadataCodec.encryptToBase64(
+          MediaMetadata(
+            fileName: fileName,
+            mimeType: mimeType,
+            isVideo: isVideo,
+            hasPreview: preview != null,
+          ),
+          dek,
+        );
+      } on FormatException catch (e) {
+        _log.warning('Metadata encoding failed: $e');
+        return UploadResult.error('元数据无效，暂未上传: $fileName');
+      }
       if (preview != null) {
         previewHashHex = CryptoService.b64Encode(await _crypto.hash(preview));
         final previewNonce = _crypto.generateNonce();
@@ -222,10 +252,7 @@ class UploadService {
         wrappedDek: wrappedDek,
         nonce: nonce,
         hashHex: hashHex,
-        fileName: fileName,
-        mimeType: mimeType,
-        isVideo: isVideo,
-        hasPreview: preview != null,
+        encryptedMetadata: encryptedMetadata,
         isCancelled: isCancelled,
       );
     } on UploadCancelledException {
@@ -255,6 +282,7 @@ class UploadService {
       hashHex,
       encrypted.length,
       thumbData: thumbJpeg,
+      thumbnailKey: thumbKey,
     );
   }
 
@@ -340,6 +368,7 @@ class UploadService {
       key,
       hashHex,
       thumbData: repairedThumb,
+      thumbnailKey: thumbKey,
     );
   }
 
@@ -349,10 +378,11 @@ class UploadService {
     required String wrappedDekB64,
     required Uint8List masterKey,
   }) async {
-    final Uint8List dek;
+    final UnwrappedMediaKey unwrapped;
     try {
-      dek = await _crypto.unwrapKey(
-        CryptoService.b64Decode(wrappedDekB64),
+      unwrapped = await unwrapMediaDekFromBase64(
+        _crypto,
+        wrappedDekB64,
         masterKey,
       );
     } on Exception catch (e) {
@@ -363,10 +393,10 @@ class UploadService {
     try {
       final hashHex = CryptoService.b64Encode(await _crypto.hash(preview));
       final nonce = _crypto.generateNonce();
-      final encrypted = await _crypto.encrypt(preview, dek, nonce);
+      final encrypted = await _crypto.encrypt(preview, unwrapped.dek, nonce);
       await _putPreview(previewKey, encrypted, hashHex);
     } finally {
-      _crypto.secureFree(dek);
+      _crypto.secureFree(unwrapped.dek);
     }
   }
 
@@ -397,20 +427,14 @@ class UploadService {
     required Uint8List wrappedDek,
     required Uint8List nonce,
     required String hashHex,
-    required String fileName,
-    required String mimeType,
-    required bool isVideo,
-    required bool hasPreview,
+    required String encryptedMetadata,
     required bool Function() isCancelled,
   }) async {
     final metadata = {
       'dek': CryptoService.b64Encode(wrappedDek),
       'nonce': CryptoService.b64Encode(nonce),
       'hash': hashHex,
-      'filename': fileName,
-      'mimetype': mimeType,
-      'isvideo': isVideo ? 'true' : 'false',
-      if (hasPreview) 'haspreview': 'true',
+      kEncryptedMetadataKey: encryptedMetadata,
     };
     if (encrypted.length > kMultipartThreshold) {
       await _uploadMultipart(
@@ -471,9 +495,14 @@ class UploadService {
     final thumbDek = _crypto.generateDek();
     final Uint8List encryptedThumb;
     final Uint8List wrappedThumbDek;
+    late final String encryptedMetadata;
     try {
       encryptedThumb = await _crypto.encrypt(thumbJpeg, thumbDek, thumbNonce);
-      wrappedThumbDek = await _crypto.wrapKey(thumbDek, masterKey);
+      wrappedThumbDek = await wrapMediaDek(_crypto, thumbDek, masterKey);
+      encryptedMetadata = await _metadataCodec.encryptToBase64(
+        MediaMetadata(mimeType: mimeType, isVideo: isVideo),
+        thumbDek,
+      );
     } finally {
       _crypto.secureFree(thumbDek);
     }
@@ -485,8 +514,7 @@ class UploadService {
         metadata: {
           'dek': CryptoService.b64Encode(wrappedThumbDek),
           'nonce': CryptoService.b64Encode(thumbNonce),
-          'mimetype': mimeType,
-          'isvideo': isVideo ? 'true' : 'false',
+          kEncryptedMetadataKey: encryptedMetadata,
         },
         contentType: 'application/octet-stream',
       ),
@@ -564,6 +592,7 @@ class _PreviewUnwrapException implements Exception {
 class UploadResult {
   final bool success;
   final String? s3Key;
+  final String? thumbnailKey;
   final String? fileHash;
   final int? size;
   final Uint8List? thumbData;
@@ -573,6 +602,7 @@ class UploadResult {
   UploadResult._({
     required this.success,
     this.s3Key,
+    this.thumbnailKey,
     this.fileHash,
     this.size,
     this.thumbData,
@@ -585,10 +615,12 @@ class UploadResult {
     String hash,
     int size, {
     Uint8List? thumbData,
+    String? thumbnailKey,
   }) =>
       UploadResult._(
         success: true,
         s3Key: key,
+        thumbnailKey: thumbnailKey,
         fileHash: hash,
         size: size,
         thumbData: thumbData,
@@ -598,10 +630,12 @@ class UploadResult {
     String key,
     String hash, {
     Uint8List? thumbData,
+    String? thumbnailKey,
   }) =>
       UploadResult._(
         success: true,
         s3Key: key,
+        thumbnailKey: thumbnailKey,
         fileHash: hash,
         thumbData: thumbData,
         remoteExists: true,

@@ -1,122 +1,140 @@
-import 'package:device_info_plus/device_info_plus.dart';
+import 'dart:convert';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:logging/logging.dart';
 import 'package:uuid/uuid.dart';
 
-/// Manages this device's unique ID and human-readable name.
+/// Manages this device's opaque S3 path identifiers.
 ///
-/// Device ID (UUID v4) is generated once on first launch and persisted in Keychain.
-/// Device name comes from iOS Settings > General > About > Name.
+/// A random UUID v4 is generated once on first launch and persisted in
+/// Keychain. Legacy `{name}-{model}` path IDs are captured into a historical
+/// list (for upload dedupe) and removed so the device name no longer leaks
+/// into S3 keys.
 class DeviceService {
+  DeviceService({
+    FlutterSecureStorage? storage,
+    String Function()? idGenerator,
+  })  : _storage = storage ?? const FlutterSecureStorage(),
+        _generateId = idGenerator ?? _defaultRandomId;
+
   final Logger _log = Logger('DeviceService');
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
-  static const _idKey = 'device_id';
-  static const _nameKey = 'device_name';
-  static const _pathIdKey = 'device_path_id';
+  final FlutterSecureStorage _storage;
+  final String Function() _generateId;
+  static const _legacyPathIdKey = 'device_path_id';
+  static const _legacyNameKey = 'device_name';
+  static const _pathIdKey = 'device_path_id_v2';
+  static const _legacyPathIdsKey = 'legacy_device_path_ids_v1';
+  static final _uuidV4Pattern = RegExp(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+  );
+  static final _legacyPathIdPattern = RegExp(r'^[A-Za-z0-9._-]{1,200}$');
 
-  String? _cachedId;
-  String? _cachedName;
-  String? _cachedModel;
+  static String _defaultRandomId() => const Uuid().v4();
+
   String? _cachedPathId;
+  List<String>? _cachedLegacyPathIds;
+  Future<String>? _pendingPathId;
 
-  /// Get a human-friendly default S3 prefix from device name + model.
-  Future<String> getDefaultPrefix() async {
-    final name = await getDeviceName();
-    final model = await _getDeviceModel();
-    return '$name-$model';
+  /// Get this device's S3 path identifier: a random opaque UUID v4.
+  ///
+  /// Concurrent callers share one in-flight generation. Existing objects
+  /// under legacy prefixes remain readable because cloud listing scans every
+  /// prefix under `enpix/` and upload dedupe checks [getLegacyDevicePathIds].
+  Future<String> getDevicePathId() {
+    final cached = _cachedPathId;
+    if (cached != null) return Future<String>.value(cached);
+    final pending = _pendingPathId;
+    if (pending != null) return pending;
+
+    late final Future<String> future;
+    future = _loadOrCreatePathId().whenComplete(() {
+      if (identical(_pendingPathId, future)) _pendingPathId = null;
+    });
+    _pendingPathId = future;
+    return future;
   }
 
-  /// Get this device's S3 path identifier: sanitized "{name}-{model}".
-  ///
-  /// Generated once on first launch from the current device name + model,
-  /// then persisted in Keychain. Survives device renames, restarts, and
-  /// app reinstalls — photos always stay under one consistent path.
-  Future<String> getDevicePathId() async {
-    if (_cachedPathId != null) return _cachedPathId!;
-
+  Future<String> _loadOrCreatePathId() async {
     final stored = await _storage.read(key: _pathIdKey);
-    if (stored != null) {
+    if (stored != null && _isOpaquePathId(stored)) {
       _cachedPathId = stored;
       return stored;
     }
 
-    // First launch: generate from current name + model, then lock it in.
-    final name = await getDeviceName();
-    final model = await _getDeviceModel();
-    final pathId = _sanitizeForS3('$name-$model');
+    final pathId = _generateId().toLowerCase();
+    if (!_isOpaquePathId(pathId)) {
+      throw StateError('Device path ID generator returned an invalid UUID');
+    }
+
+    // Preserve the legacy prefix for upload dedupe, then remove the
+    // human-readable device-key entries.
+    final legacy = await _storage.read(key: _legacyPathIdKey);
+    if (legacy != null && _isLegacyPathId(legacy) && legacy != pathId) {
+      await _appendLegacyPathId(legacy);
+    }
     await _storage.write(key: _pathIdKey, value: pathId);
+    await _deleteBestEffort(_legacyPathIdKey);
+    await _deleteBestEffort(_legacyNameKey);
+
     _cachedPathId = pathId;
-    _log.info('Device path ID generated: $pathId');
+    _log.info('Random device path ID generated');
     return pathId;
   }
 
-  /// Remove characters unsafe or inconvenient in S3 object keys.
-  static String sanitizeForS3(String raw) {
-    var s = raw.replaceAll(RegExp(r'\s+'), '-');
-    s = s.replaceAll(RegExp(r'[^a-zA-Z0-9._\-]'), '');
-    s = s.replaceAll(RegExp(r'-{2,}'), '-');
-    s = s.replaceAll(RegExp(r'^[-.]+|[-.]+$'), '');
-    return s.isEmpty ? 'unknown-device' : s;
-  }
-
-  String _sanitizeForS3(String raw) => DeviceService.sanitizeForS3(raw);
-
-  /// Get this device's model identifier in compact lowercase form.
-  /// "iPhone 8" → "iphone8", "iPhone X" → "iphonex".
-  Future<String> _getDeviceModel() async {
-    if (_cachedModel != null) return _cachedModel!;
-
-    final deviceInfo = DeviceInfoPlugin();
-    final iosInfo = await deviceInfo.iosInfo;
-    final raw = iosInfo.modelName;
-    final sanitized = raw.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-    _cachedModel = sanitized;
-    _log.info('Device model: $raw → $sanitized');
-    return sanitized;
-  }
-
-  /// Get or create this device's unique ID.
-  Future<String> getDeviceId() async {
-    if (_cachedId != null) return _cachedId!;
-
-    var id = await _storage.read(key: _idKey);
-    if (id == null) {
-      id = const Uuid().v4();
-      await _storage.write(key: _idKey, value: id);
-      _log.info('Generated new device ID: $id');
+  /// Historical device path prefixes that may still contain old objects.
+  Future<List<String>> getLegacyDevicePathIds() async {
+    final cached = _cachedLegacyPathIds;
+    if (cached != null) return List<String>.unmodifiable(cached);
+    try {
+      final stored = await _storage.read(key: _legacyPathIdsKey);
+      final ids = _parseLegacyPathIds(stored);
+      _cachedLegacyPathIds = ids;
+      return List<String>.unmodifiable(ids);
+    } on Exception catch (e) {
+      _log.warning('Failed to read legacy device path IDs: $e');
+      return const <String>[];
     }
-    _cachedId = id;
-    return id;
   }
 
-  /// Get this device's human-readable name, always from the OS.
-  /// Caches in-memory for the session; Keychain is used only as a
-  /// reference to detect renames (not as the primary source).
-  Future<String> getDeviceName() async {
-    if (_cachedName != null) return _cachedName!;
-
-    final deviceInfo = DeviceInfoPlugin();
-    final iosInfo = await deviceInfo.iosInfo;
-    final name = iosInfo.name; // e.g. "wyang 的 iPhone 8"
-
-    // Detect rename and update Keychain.
-    final stored = await _storage.read(key: _nameKey);
-    if (stored != name) {
-      await _storage.write(key: _nameKey, value: name);
+  Future<void> _appendLegacyPathId(String id) async {
+    final stored = await _storage.read(key: _legacyPathIdsKey);
+    final ids = _parseLegacyPathIds(stored);
+    if (!ids.contains(id)) {
+      ids.add(id);
+      await _storage.write(key: _legacyPathIdsKey, value: jsonEncode(ids));
     }
-
-    _cachedName = name;
-    _log.info('Device name: $name');
-    return name;
+    _cachedLegacyPathIds = ids;
   }
 
-  /// Refresh device name from OS (e.g. user renamed their phone).
-  Future<String> refreshDeviceName() async {
-    final deviceInfo = DeviceInfoPlugin();
-    final iosInfo = await deviceInfo.iosInfo;
-    final name = iosInfo.name;
-    await _storage.write(key: _nameKey, value: name);
-    _cachedName = name;
-    return name;
+  Future<void> _deleteBestEffort(String key) async {
+    try {
+      await _storage.delete(key: key);
+    } on Exception catch (e) {
+      _log.warning('Failed to delete legacy storage key $key: $e');
+    }
   }
+
+  static List<String> _parseLegacyPathIds(String? stored) {
+    if (stored == null || stored.isEmpty) return <String>[];
+    try {
+      final decoded = jsonDecode(stored);
+      if (decoded is! List) return <String>[];
+      return <String>[
+        for (final item in decoded)
+          if (item is String && _isLegacyPathId(item)) item,
+      ];
+    } on FormatException catch (e) {
+      // Corrupted legacy list is ignored rather than breaking backups.
+      Logger('DeviceService').warning('Ignoring corrupt legacy path IDs: $e');
+      return <String>[];
+    }
+  }
+
+  static bool _isOpaquePathId(String value) => _uuidV4Pattern.hasMatch(value);
+
+  static bool _isLegacyPathId(String value) =>
+      _legacyPathIdPattern.hasMatch(value) &&
+      value != '.' &&
+      value != '..' &&
+      !value.contains('..');
 }

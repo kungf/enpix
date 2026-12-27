@@ -40,6 +40,7 @@ class S3Service {
   StorageConfig? _config;
   String? _pathPrefix;
   String? _deviceId;
+  List<String> _legacyDeviceIds = const <String>[];
 
   void configure(
     StorageConfig config, {
@@ -50,12 +51,19 @@ class S3Service {
     _config = config;
     _pathPrefix = kekFingerprint;
     _deviceId = deviceId;
+    _legacyDeviceIds = const <String>[];
     _dio.options.baseUrl = config.endpointUrl;
   }
 
   /// Update only the deviceId (used by BackupManager before uploading).
   void setDeviceId(String deviceId) {
     _deviceId = deviceId;
+  }
+
+  /// Historical device path prefixes (e.g. legacy `{name}-{model}`) that
+  /// still contain objects uploaded before the random UUID migration.
+  void setLegacyDeviceIds(Iterable<String> ids) {
+    _legacyDeviceIds = List<String>.unmodifiable(ids);
   }
 
   bool get isConfigured => _config != null;
@@ -66,6 +74,7 @@ class S3Service {
     _config = null;
     _pathPrefix = null;
     _deviceId = null;
+    _legacyDeviceIds = const <String>[];
   }
 
   /// Whether an error from an S3 HTTP call is worth retrying.
@@ -87,7 +96,7 @@ class S3Service {
 
   /// Build the base S3 key prefix: enpix/{prefix}{deviceId}
   /// - prefix: user-configured subfolder, empty by default
-  /// - deviceId: human-readable "{name}-{model}" (e.g. "wyang-iphone8")
+  /// - deviceId: random opaque UUID v4 (legacy name-model prefixes still list)
   /// - If prefix is non-empty and doesn't end with "/", a "/" is inserted.
   static String _keyBase(String prefix, String? deviceId) {
     final prefixSeg =
@@ -160,6 +169,28 @@ class S3Service {
       createdAt,
       deviceId: _deviceId,
     );
+  }
+
+  /// All key sets for one file: current device prefix first, followed by
+  /// legacy device prefixes that may still hold the same object.
+  List<S3KeySet> keySetsFor(String fileId, DateTime createdAt) {
+    final prefix = _pathPrefix ?? '';
+    final seen = <String?>{};
+    final sets = <S3KeySet>[];
+    for (final id in <String?>[_deviceId, ..._legacyDeviceIds]) {
+      if (!seen.add(id)) continue;
+      sets.add(
+        S3KeySet(
+          deviceId: id,
+          originalKey: generateKey(prefix, fileId, createdAt, deviceId: id),
+          thumbnailKey:
+              generateThumbKey(prefix, fileId, createdAt, deviceId: id),
+          previewKey:
+              generatePreviewKey(prefix, fileId, createdAt, deviceId: id),
+        ),
+      );
+    }
+    return sets;
   }
 
   /// Generate S3 key for debug/diagnostic files.
@@ -745,4 +776,19 @@ class S3Part {
   final String etag;
 
   const S3Part(this.partNumber, this.etag);
+}
+
+/// Correlated object keys for one device prefix and one file id.
+class S3KeySet {
+  const S3KeySet({
+    required this.deviceId,
+    required this.originalKey,
+    required this.thumbnailKey,
+    required this.previewKey,
+  });
+
+  final String? deviceId;
+  final String originalKey;
+  final String thumbnailKey;
+  final String previewKey;
 }

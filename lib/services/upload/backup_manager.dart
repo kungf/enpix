@@ -8,6 +8,8 @@ import 'package:photo_manager/photo_manager.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/utils/format_bytes.dart';
 import '../crypto/credential_service.dart';
+import '../crypto/crypto_service.dart';
+import '../crypto/media_key_envelope.dart';
 import '../device_service.dart';
 import '../network/network_guard.dart';
 import '../settings/upload_settings.dart';
@@ -37,6 +39,7 @@ class BackupManager extends StateNotifier<BackupTask> {
   final DateTime Function() _now;
   final AssetThumbnailProvider _thumbnailProvider;
   final int _maxInMemoryUploadBytes;
+  final CryptoService _crypto;
 
   bool _cancelled = false;
   Completer<void>? _activeRun;
@@ -56,12 +59,14 @@ class BackupManager extends StateNotifier<BackupTask> {
     DateTime Function()? now,
     AssetThumbnailProvider? thumbnailProvider,
     int? maxInMemoryUploadBytes,
+    CryptoService? crypto,
   })  : _readSettings = readSettings ?? _defaultSettings,
         _now = now ?? DateTime.now,
         _thumbnailProvider =
             thumbnailProvider ?? const PhotoManagerThumbnailProvider(),
         _maxInMemoryUploadBytes =
             maxInMemoryUploadBytes ?? AppConstants.maxInMemoryUploadBytes,
+        _crypto = crypto ?? CryptoService(),
         super(BackupTask(startedAt: DateTime.now()));
 
   bool get _hasActiveSession =>
@@ -116,6 +121,17 @@ class BackupManager extends StateNotifier<BackupTask> {
     }
   }
 
+  Future<void> _configureS3DeviceIds({bool nonFatal = false}) async {
+    try {
+      final deviceId = await _deviceService.getDevicePathId();
+      _s3.setDeviceId(deviceId);
+      _s3.setLegacyDeviceIds(await _deviceService.getLegacyDevicePathIds());
+    } catch (e) {
+      if (!nonFatal) rethrow;
+      _log.warning('Failed to get device path ID (non-fatal): $e');
+    }
+  }
+
   /// Start a force-full backup — re-uploads everything regardless of S3 state.
   Future<void> startForceFull() => _trackRun(() => _startFull(force: true));
 
@@ -151,13 +167,8 @@ class BackupManager extends StateNotifier<BackupTask> {
       currentFileName: '扫描照片...',
     );
 
-    // Set human-readable device ID for S3 key generation.
-    try {
-      final deviceId = await _deviceService.getDevicePathId();
-      _s3.setDeviceId(deviceId);
-    } catch (e) {
-      _log.warning('Failed to get device path ID (non-fatal): $e');
-    }
+    // Set current + legacy device IDs for S3 key generation/dedupe.
+    await _configureS3DeviceIds(nonFatal: true);
 
     // Scan local photos (newest first).
     final albums = await PhotoManager.getAssetPathList(
@@ -227,9 +238,8 @@ class BackupManager extends StateNotifier<BackupTask> {
 
     _cancelled = false;
 
-    // Ensure deviceId is set for key generation.
-    final deviceId = await _deviceService.getDevicePathId();
-    _s3.setDeviceId(deviceId);
+    // Ensure current + legacy device IDs are set for key generation/dedupe.
+    await _configureS3DeviceIds();
 
     // Pre-filter: remove age-excluded assets, then keep un-uploaded or
     // legacy link-backfill candidates.
@@ -382,8 +392,11 @@ class BackupManager extends StateNotifier<BackupTask> {
     await _uploadErrorReport(errors, completed, failed, skipped);
   }
 
-  /// Upload error report to S3 debug directory for remote diagnostics.
-  /// Throws on failure — callers should handle errors.
+  /// Uploads an encrypted error report to the S3 debug directory.
+  ///
+  /// The report is encrypted with a random DEK wrapped under the Master Key;
+  /// no plaintext metadata or filename hash is written. Only the user holding
+  /// the Master Key can decrypt it. Throws on failure — callers handle errors.
   Future<void> _uploadErrorReport(
     List<String> errors,
     int completed,
@@ -393,27 +406,61 @@ class BackupManager extends StateNotifier<BackupTask> {
     if (!_s3.isConfigured) {
       throw StateError('S3 未配置，无法上传错误报告');
     }
-    final now = DateTime.now();
-    final ts =
-        '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}'
-        '_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}'
-        '_${now.millisecond.toString().padLeft(3, '0')}';
-    final fileName = 'backup_errors_$ts.json';
-    final key = _s3.makeDebugKey(fileName);
+    final sessionKey = _credService.sessionMasterKey;
+    if (sessionKey == null || !_credService.isSessionActive) {
+      throw StateError('会话已锁定，请先解锁');
+    }
+    // Snapshot the live session buffer — SessionLock zeroes it in place on
+    // endSession() while this upload awaits crypto.
+    final masterKey = Uint8List.fromList(sessionKey);
+    try {
+      final now = DateTime.now();
+      final ts =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}'
+          '_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}'
+          '_${now.millisecond.toString().padLeft(3, '0')}';
+      final fileName = 'backup_errors_$ts.enc';
+      final key = _s3.makeDebugKey(fileName);
 
-    _log.info('Uploading error report to: $key');
+      _log.info('Uploading encrypted error report to: $key');
 
-    final report = {
-      'timestamp': now.toIso8601String(),
-      'completed': completed,
-      'failed': failed,
-      'skipped': skipped,
-      'errors': errors,
-    };
-    final data = Uint8List.fromList(utf8.encode(jsonEncode(report)));
+      final report = {
+        'v': 1,
+        'timestamp': now.toIso8601String(),
+        'completed': completed,
+        'failed': failed,
+        'skipped': skipped,
+        'errors': errors,
+      };
+      final reportBytes = Uint8List.fromList(utf8.encode(jsonEncode(report)));
+      try {
+        final dek = _crypto.generateDek();
+        final Uint8List encrypted;
+        final Uint8List wrappedDek;
+        try {
+          encrypted = await _crypto.encrypt(
+            reportBytes,
+            dek,
+            _crypto.generateNonce(),
+          );
+          wrappedDek = await wrapMediaDek(_crypto, dek, masterKey);
+        } finally {
+          _crypto.secureFree(dek);
+        }
 
-    await _s3.putObject(key, data, contentType: 'application/json');
-    _log.info('Error report uploaded successfully: $key');
+        await _s3.putObject(
+          key,
+          encrypted,
+          metadata: {'dek': CryptoService.b64Encode(wrappedDek)},
+          contentType: 'application/octet-stream',
+        );
+        _log.info('Encrypted error report uploaded successfully: $key');
+      } finally {
+        _crypto.secureFree(reportBytes);
+      }
+    } finally {
+      _crypto.secureFree(masterKey);
+    }
   }
 
   /// Stop the current backup.
@@ -456,9 +503,10 @@ class BackupManager extends StateNotifier<BackupTask> {
     final createdAt = r.createdAt;
     final record = ThumbnailRecord.fromUpload(
       fileHash: fileHash,
-      thumbnailKey: fileHash != null && createdAt != null
-          ? _s3.makeThumbKey(fileHash, createdAt)
-          : null,
+      thumbnailKey: r.thumbnailKey ??
+          (fileHash != null && createdAt != null
+              ? _s3.makeThumbKey(fileHash, createdAt)
+              : null),
       assetId: r.assetId,
       fileName: r.fileName,
       mimeType: r.mimeType,
@@ -654,6 +702,7 @@ class BackupManager extends StateNotifier<BackupTask> {
           remoteExists: result.remoteExists,
           size: result.size ?? 0,
           thumbData: result.thumbData,
+          thumbnailKey: result.thumbnailKey,
           fileHash: result.fileHash,
           createdAt: asset.createDateTime,
           uploadedAt: _now(),
@@ -730,6 +779,7 @@ class _AssetResult {
   final bool remoteExists;
   final int size;
   final Uint8List? thumbData;
+  final String? thumbnailKey;
   final String? error;
   final String? fileHash;
   final DateTime? createdAt;
@@ -745,6 +795,7 @@ class _AssetResult {
     this.remoteExists = false,
     this.size = 0,
     this.thumbData,
+    this.thumbnailKey,
     this.error,
     this.fileHash,
     this.createdAt,

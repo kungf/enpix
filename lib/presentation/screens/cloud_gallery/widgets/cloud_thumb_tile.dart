@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -44,28 +45,36 @@ class _CloudThumbTileState extends ConsumerState<CloudThumbTile> {
   @override
   void initState() {
     super.initState();
-    _load();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(covariant CloudThumbTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.media.thumbnailKey == widget.media.thumbnailKey) return;
+    _data = null;
+    _loading = true;
+    unawaited(_load());
   }
 
   Future<void> _load() async {
+    final media = widget.media;
     final data = await ref.read(cloudThumbnailLoaderProvider).load(
-          widget.media.fileId,
-          _fetch,
+          media.fileId,
+          () => _fetch(media),
         );
-    if (!mounted) return;
+    if (!mounted || widget.media.thumbnailKey != media.thumbnailKey) return;
     setState(() {
       _data = data;
       _loading = false;
     });
   }
 
-  Future<Uint8List?> _fetch() async {
+  Future<Uint8List?> _fetch(CloudMedia media) async {
     try {
-      return await ref
-          .read(cloudMediaRepositoryProvider)
-          .loadThumbnail(widget.media);
+      return await ref.read(cloudMediaRepositoryProvider).loadThumbnail(media);
     } on Exception catch (e) {
-      _log.warning('Thumbnail load failed: ${widget.media.thumbnailKey} — $e');
+      _log.warning('Thumbnail load failed: ${media.thumbnailKey} — $e');
       return null;
     }
   }

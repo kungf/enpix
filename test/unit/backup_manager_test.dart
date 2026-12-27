@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -12,6 +13,7 @@ import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/crypto/credential_service.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/crypto/media_key_envelope.dart';
 import 'package:enpix/services/device_service.dart';
 import 'package:enpix/services/network/network_guard.dart';
 import 'package:enpix/services/storage/s3_service.dart';
@@ -36,6 +38,22 @@ class _MockDeviceService extends Mock implements DeviceService {}
 class _FakeCrypto extends CryptoService {
   @override
   void secureFree(Uint8List b) {}
+}
+
+class _DelayedCrypto extends CryptoService {
+  final Completer<void> started = Completer<void>();
+  final Completer<void> release = Completer<void>();
+
+  @override
+  Future<Uint8List> encrypt(
+    Uint8List plain,
+    Uint8List dek,
+    Uint8List nonce,
+  ) async {
+    if (!started.isCompleted) started.complete();
+    await release.future;
+    return super.encrypt(plain, dek, nonce);
+  }
 }
 
 class _FixedProbe implements NetworkProbe {
@@ -241,6 +259,8 @@ void main() {
 
       uploader = _FakeUploadService();
       when(() => device.getDevicePathId()).thenAnswer((_) async => 'dev');
+      when(() => device.getLegacyDevicePathIds())
+          .thenAnswer((_) async => const <String>[]);
       when(() => s3.makeThumbKey(any(), any())).thenReturn('thumb-key');
       when(() => tracker.isUploaded(any())).thenAnswer((_) async => false);
       when(() => tracker.uploadedAssetIdsWithoutFileId)
@@ -289,6 +309,30 @@ void main() {
         ),
       ).called(1);
       verify(() => tracker.save()).called(1);
+    });
+
+    test('caches thumbnails using the returned legacy thumbnail key', () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      final thumb = Uint8List.fromList([0xFF, 0xD8, 0xFF, 1]);
+      uploader.result = UploadResult.remoteExists(
+        'legacy-key',
+        'hash-1',
+        thumbData: thumb,
+        thumbnailKey: 'enpix/wyang-iphone8/thumbs/20260309/hash-1_thumb.enc',
+      );
+      when(() => thumbnails.save(any(), any())).thenAnswer((_) async {});
+
+      await uploadManager.start([asset]);
+
+      final saved = verify(
+        () => thumbnails.save(captureAny(), captureAny()),
+      ).captured;
+      final record = saved[0] as ThumbnailRecord;
+      expect(
+        record.thumbnailKey,
+        'enpix/wyang-iphone8/thumbs/20260309/hash-1_thumb.enc',
+      );
+      expect(saved[1], thumb);
     });
 
     test('remoteExists backfills the link without rewriting timestamp',
@@ -640,9 +684,13 @@ void main() {
       verifyNever(() => s3.makeDebugKey(any()));
     });
 
-    test('reportErrors uploads only on explicit user request', () async {
+    test('reportErrors uploads an encrypted report only on explicit request',
+        () async {
+      final masterKey = Uint8List.fromList(List<int>.filled(32, 7));
+      cred.restoreWithMasterKey(masterKey);
       when(() => s3.isConfigured).thenReturn(true);
-      when(() => s3.makeDebugKey(any())).thenReturn('enpix/debug/report.json');
+      when(() => s3.makeDebugKey(any()))
+          .thenReturn('enpix/random-device/debug/report.enc');
       when(
         () => s3.putObject(
           any(),
@@ -658,13 +706,116 @@ void main() {
         () => s3.putObject(
           captureAny(),
           captureAny(),
-          metadata: any(named: 'metadata'),
-          contentType: 'application/json',
+          metadata: captureAny(named: 'metadata'),
+          contentType: captureAny(named: 'contentType'),
         ),
       ).captured;
-      expect(captured[0], 'enpix/debug/report.json');
-      final decoded = utf8.decode(captured[1] as Uint8List);
-      expect(decoded, contains('读取文件失败'));
+      final key = captured[0] as String;
+      final body = captured[1] as Uint8List;
+      final metadata = captured[2] as Map<String, String>;
+      final contentType = captured[3] as String;
+      expect(key, 'enpix/random-device/debug/report.enc');
+      expect(contentType, 'application/octet-stream');
+      expect(metadata['dek'], isNotNull);
+      expect(metadata['hash'], isNull);
+      expect(metadata['filename'], isNull);
+      expect(
+        utf8.decode(body, allowMalformed: true),
+        isNot(contains('读取文件失败')),
+      );
+
+      final debugFileName =
+          verify(() => s3.makeDebugKey(captureAny())).captured.single as String;
+      expect(debugFileName, endsWith('.enc'));
+
+      final crypto = CryptoService();
+      final unwrapped = await unwrapMediaDekFromBase64(
+        crypto,
+        metadata['dek']!,
+        masterKey,
+      );
+      try {
+        final plain = await crypto.decrypt(body, unwrapped.dek);
+        final decoded = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+        expect(decoded['v'], 1);
+        expect(decoded['errors'], contains('读取文件失败'));
+      } finally {
+        crypto.secureFree(unwrapped.dek);
+      }
+    });
+
+    test('reportErrors refuses to upload when the session is locked', () async {
+      when(() => s3.isConfigured).thenReturn(true);
+
+      await expectLater(
+        uploadManager.reportErrors(['读取文件失败']),
+        throwsA(isA<StateError>()),
+      );
+      verifyNever(
+        () => s3.putObject(
+          any(),
+          any(),
+          metadata: any(named: 'metadata'),
+          contentType: any(named: 'contentType'),
+        ),
+      );
+    });
+
+    test('reportErrors snapshots the master key before awaiting crypto',
+        () async {
+      final originalKey = Uint8List.fromList(List<int>.filled(32, 9));
+      cred.restoreWithMasterKey(Uint8List.fromList(originalKey));
+      when(() => s3.isConfigured).thenReturn(true);
+      when(() => s3.makeDebugKey(any())).thenReturn('enpix/debug/report.enc');
+      when(
+        () => s3.putObject(
+          any(),
+          any(),
+          metadata: any(named: 'metadata'),
+          contentType: any(named: 'contentType'),
+        ),
+      ).thenAnswer((_) async {});
+      final delayed = _DelayedCrypto();
+      final manager = BackupManager(
+        uploader,
+        tracker,
+        thumbnails,
+        cred,
+        s3,
+        device,
+        NetworkGuard(probe: _FixedProbe(), wifiOnly: () => true),
+        crypto: delayed,
+      );
+      addTearDown(manager.dispose);
+
+      final upload = manager.reportErrors(['读取文件失败']);
+      await delayed.started.future;
+      cred.endSession();
+      delayed.release.complete();
+      await upload;
+
+      final captured = verify(
+        () => s3.putObject(
+          captureAny(),
+          captureAny(),
+          metadata: captureAny(named: 'metadata'),
+          contentType: 'application/octet-stream',
+        ),
+      ).captured;
+      final body = captured[1] as Uint8List;
+      final metadata = captured[2] as Map<String, String>;
+      final crypto = CryptoService();
+      final unwrapped = await unwrapMediaDekFromBase64(
+        crypto,
+        metadata['dek']!,
+        originalKey,
+      );
+      try {
+        final plain = await crypto.decrypt(body, unwrapped.dek);
+        expect(utf8.decode(plain), contains('读取文件失败'));
+      } finally {
+        crypto.secureFree(unwrapped.dek);
+      }
     });
   });
 }

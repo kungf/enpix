@@ -99,6 +99,7 @@ final backupManagerProvider =
     ref.watch(networkGuardProvider),
     readSettings: () => ref.read(uploadSettingsProvider),
     thumbnailProvider: ref.watch(assetThumbnailProvider),
+    crypto: ref.watch(cryptoServiceProvider),
   );
 });
 

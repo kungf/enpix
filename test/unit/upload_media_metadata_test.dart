@@ -7,6 +7,8 @@ import 'package:image/image.dart' as img;
 
 import 'package:enpix/domain/entities/storage_config.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/crypto/media_key_envelope.dart';
+import 'package:enpix/services/crypto/media_metadata.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 import 'package:enpix/services/upload/upload_service.dart';
 
@@ -84,22 +86,40 @@ void main() {
     expect(previewPut.headers['x-amz-meta-dek'], isNull);
     expect(previewPut.headers['x-amz-meta-nonce'], isNull);
     expect(previewPut.headers['x-amz-meta-hash'], previewHash);
+    expect(previewPut.headers['x-amz-meta-encmeta'], isNull);
     expect(previewPut.headers['Content-Type'], 'application/octet-stream');
 
     final original = puts[1];
     expect(original.uri.path, endsWith('.enc'));
     expect(original.uri.path, isNot(contains('/previews/')));
-    expect(original.headers['x-amz-meta-mimetype'], 'image/heic');
-    expect(original.headers['x-amz-meta-isvideo'], 'false');
-    expect(original.headers['x-amz-meta-haspreview'], 'true');
-    expect(original.headers['x-amz-meta-filename'], 'IMG_0001.HEIC');
+    expect(original.headers['x-amz-meta-filename'], isNull);
+    expect(original.headers['x-amz-meta-mimetype'], isNull);
+    expect(original.headers['x-amz-meta-isvideo'], isNull);
+    expect(original.headers['x-amz-meta-haspreview'], isNull);
+    expect(original.headers['x-amz-meta-encmeta'], isNotNull);
     expect(original.headers['Content-Type'], 'application/octet-stream');
+    final originalMeta = await _decryptMetaFromHeaders(
+      original.headers,
+      masterKey,
+    );
+    expect(originalMeta.fileName, 'IMG_0001.HEIC');
+    expect(originalMeta.mimeType, 'image/heic');
+    expect(originalMeta.isVideo, isFalse);
+    expect(originalMeta.hasPreview, isTrue);
 
     final thumbPut = puts[2];
     expect(thumbPut.uri.path, contains('/thumbs/'));
-    expect(thumbPut.headers['x-amz-meta-mimetype'], 'image/heic');
-    expect(thumbPut.headers['x-amz-meta-isvideo'], 'false');
+    expect(thumbPut.headers['x-amz-meta-filename'], isNull);
+    expect(thumbPut.headers['x-amz-meta-mimetype'], isNull);
+    expect(thumbPut.headers['x-amz-meta-isvideo'], isNull);
+    expect(thumbPut.headers['x-amz-meta-encmeta'], isNotNull);
     expect(thumbPut.headers['Content-Type'], 'application/octet-stream');
+    final thumbMeta = await _decryptMetaFromHeaders(
+      thumbPut.headers,
+      masterKey,
+    );
+    expect(thumbMeta.mimeType, 'image/heic');
+    expect(thumbMeta.isVideo, isFalse);
   });
 
   test('uploads video thumbnails and marks the object as video', () async {
@@ -124,10 +144,28 @@ void main() {
 
     final puts = adapter.requests.where((r) => r.method == 'PUT').toList();
     expect(puts, hasLength(2)); // original + thumbnail, no preview
-    expect(puts[0].headers['x-amz-meta-mimetype'], 'video/quicktime');
-    expect(puts[0].headers['x-amz-meta-isvideo'], 'true');
+    expect(puts[0].headers['x-amz-meta-filename'], isNull);
+    expect(puts[0].headers['x-amz-meta-mimetype'], isNull);
+    expect(puts[0].headers['x-amz-meta-isvideo'], isNull);
     expect(puts[0].headers['x-amz-meta-haspreview'], isNull);
+    expect(puts[0].headers['Content-Type'], 'application/octet-stream');
+    final originalMeta = await _decryptMetaFromHeaders(
+      puts[0].headers,
+      masterKey,
+    );
+    expect(originalMeta.fileName, 'clip.MOV');
+    expect(originalMeta.mimeType, 'video/quicktime');
+    expect(originalMeta.isVideo, isTrue);
+    expect(originalMeta.hasPreview, isFalse);
     expect(puts[1].uri.path, endsWith('_thumb.enc'));
+    expect(puts[1].headers['x-amz-meta-mimetype'], isNull);
+    expect(puts[1].headers['x-amz-meta-isvideo'], isNull);
+    final thumbMeta = await _decryptMetaFromHeaders(
+      puts[1].headers,
+      masterKey,
+    );
+    expect(thumbMeta.mimeType, 'video/quicktime');
+    expect(thumbMeta.isVideo, isTrue);
   });
 
   test('falls back to local JPEG decoding when no thumbnail bytes are given',
@@ -214,6 +252,22 @@ void main() {
     expect(adapter.requests.where((r) => r.method == 'PUT'), isEmpty);
   });
 
+  test('rejects invalid metadata before uploading any object', () async {
+    adapter.queueResponse(const ScriptedResponse(404)); // HEAD only
+
+    final result = await uploader.upload(
+      plaintext: _jpeg(),
+      fileName: 'a' * 200,
+      mimeType: 'image/jpeg',
+      createdAt: DateTime(2026, 12, 27),
+      masterKey: masterKey,
+    );
+
+    expect(result.success, isFalse);
+    expect(result.error, contains('元数据'));
+    expect(adapter.requests.where((r) => r.method == 'PUT'), isEmpty);
+  });
+
   test('rejects a HEIC upload without preview bytes before uploading',
       () async {
     adapter.queueResponse(const ScriptedResponse(404));
@@ -273,6 +327,15 @@ void main() {
     final puts = adapter.requests.where((r) => r.method == 'PUT').toList();
     expect(puts, hasLength(2));
     expect(puts[0].uri.path, endsWith('_thumb.enc'));
+    expect(puts[0].headers['x-amz-meta-mimetype'], isNull);
+    expect(puts[0].headers['x-amz-meta-isvideo'], isNull);
+    expect(puts[0].headers['x-amz-meta-encmeta'], isNotNull);
+    final repairedThumbMeta = await _decryptMetaFromHeaders(
+      puts[0].headers,
+      masterKey,
+    );
+    expect(repairedThumbMeta.mimeType, 'image/heic');
+    expect(repairedThumbMeta.isVideo, isFalse);
     final thumbDecrypted = await _decryptWithWrapped(
       puts[0].body,
       puts[0].headers['x-amz-meta-dek'] as String,
@@ -293,6 +356,42 @@ void main() {
       puts.where((r) => r.uri.path.contains('/files/')),
       isEmpty,
     );
+  });
+
+  test('finds an existing object under a legacy device prefix', () async {
+    final jpeg = _jpeg();
+    final thumb = Uint8List.fromList([0xFF, 0xD8, 0xFF, 1]);
+    const legacyDevice = 'wyang-iphone8';
+    const newDevice = '3f0c2a4e-9b1d-4c7a-8e2f-1234567890ab';
+    s3
+      ..setDeviceId(newDevice)
+      ..setLegacyDeviceIds([legacyDevice]);
+    final date = DateTime(2026, 12, 27);
+    final hash = CryptoService.b64Encode(await crypto.hash(jpeg));
+    final legacyKey =
+        S3Service.generateKey('', hash, date, deviceId: legacyDevice);
+    final legacyThumbKey =
+        S3Service.generateThumbKey('', hash, date, deviceId: legacyDevice);
+    adapter
+      ..queueResponse(const ScriptedResponse(404)) // current prefix absent
+      ..queueResponse(const ScriptedResponse(200)) // legacy original exists
+      ..queueResponse(const ScriptedResponse(200)) // HEAD legacy metadata
+      ..queueResponse(const ScriptedResponse(200)); // legacy thumb exists
+
+    final result = await uploader.upload(
+      plaintext: jpeg,
+      fileName: 'photo.jpg',
+      mimeType: 'image/jpeg',
+      createdAt: date,
+      masterKey: masterKey,
+      thumbnailBytes: thumb,
+    );
+
+    expect(result.success, isTrue);
+    expect(result.remoteExists, isTrue);
+    expect(result.s3Key, legacyKey);
+    expect(result.thumbnailKey, legacyThumbKey);
+    expect(adapter.requests.where((r) => r.method == 'PUT'), isEmpty);
   });
 
   test('remoteExists rejects when a missing preview cannot be regenerated',
@@ -323,19 +422,42 @@ void main() {
   });
 }
 
+Future<MediaMetadata> _decryptMetaFromHeaders(
+  Map<String, dynamic> headers,
+  Uint8List masterKey,
+) async {
+  final crypto = CryptoService();
+  final wrappedDek = headers['x-amz-meta-dek'] as String;
+  final encoded = headers['x-amz-meta-encmeta'] as String;
+  final unwrapped = await unwrapMediaDekFromBase64(
+    crypto,
+    wrappedDek,
+    masterKey,
+  );
+  try {
+    return await MediaMetadataCodec(crypto).decryptFromBase64(
+      encoded,
+      unwrapped.dek,
+    );
+  } finally {
+    crypto.secureFree(unwrapped.dek);
+  }
+}
+
 Future<Uint8List> _decryptWithWrapped(
   Uint8List encrypted,
   String wrappedB64,
   Uint8List masterKey,
 ) async {
   final crypto = CryptoService();
-  final dek = await crypto.unwrapKey(
-    CryptoService.b64Decode(wrappedB64),
+  final unwrapped = await unwrapMediaDekFromBase64(
+    crypto,
+    wrappedB64,
     masterKey,
   );
   try {
-    return await crypto.decrypt(encrypted, dek);
+    return await crypto.decrypt(encrypted, unwrapped.dek);
   } finally {
-    crypto.secureFree(dek);
+    crypto.secureFree(unwrapped.dek);
   }
 }

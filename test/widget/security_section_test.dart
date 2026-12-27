@@ -89,6 +89,9 @@ class _FakeS3 extends S3Service {
 class _FakeDeviceService extends DeviceService {
   @override
   Future<String> getDevicePathId() async => 'test-device';
+
+  @override
+  Future<List<String>> getLegacyDevicePathIds() async => const [];
 }
 
 Uint8List _keystorePayload() {

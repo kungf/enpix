@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:enpix/domain/entities/storage_config.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/crypto/media_key_envelope.dart';
+import 'package:enpix/services/crypto/media_metadata.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 import 'package:enpix/services/upload/upload_service.dart';
 
@@ -28,8 +30,10 @@ void main() {
 
   late FakeS3Adapter adapter;
   late UploadService uploader;
+  late Uint8List masterKey;
 
   setUp(() {
+    masterKey = CryptoService().generateMasterKey();
     adapter = FakeS3Adapter();
     final dio = Dio(BaseOptions(baseUrl: 'https://s3.example.com'));
     dio.httpClientAdapter = adapter;
@@ -53,7 +57,7 @@ void main() {
       fileName: 'big.mov',
       mimeType: 'video/quicktime',
       createdAt: DateTime(2026, 1, 1),
-      masterKey: CryptoService().generateMasterKey(),
+      masterKey: masterKey,
       thumbnailBytes: thumb,
       isVideo: true,
     );
@@ -100,12 +104,22 @@ void main() {
 
       expect(init.method, 'POST');
       expect(init.uri.queryParameters, {'uploads': ''});
-      // Object metadata rides on the initiate request.
-      expect(init.headers['x-amz-meta-filename'], 'big.mov');
+      // Object metadata rides on the initiate request; sensitive fields are
+      // encrypted into x-amz-meta-encmeta rather than sent in plaintext.
+      expect(init.headers['x-amz-meta-filename'], isNull);
+      expect(init.headers['x-amz-meta-mimetype'], isNull);
+      expect(init.headers['x-amz-meta-isvideo'], isNull);
+      expect(init.headers['x-amz-meta-haspreview'], isNull);
+      expect(init.headers['x-amz-meta-encmeta'], isNotNull);
       expect(init.headers['x-amz-meta-hash'], isNotNull);
       expect(init.headers['x-amz-meta-dek'], isNotNull);
       expect(init.headers['x-amz-meta-nonce'], isNotNull);
       expect(init.headers['Content-Type'], 'application/octet-stream');
+      final metadata = await _decryptMetadata(init.headers, masterKey);
+      expect(metadata.fileName, 'big.mov');
+      expect(metadata.mimeType, 'video/quicktime');
+      expect(metadata.isVideo, isTrue);
+      expect(metadata.hasPreview, isFalse);
 
       expect(part1.method, 'PUT');
       expect(
@@ -142,8 +156,13 @@ void main() {
       expect(put.method, 'PUT');
       expect(put.uri.queryParameters, isEmpty);
       expect(put.body.length, 8 * mb);
-      // Metadata still present on the plain PUT path.
-      expect(put.headers['x-amz-meta-filename'], 'big.mov');
+      // Encrypted metadata still present on the plain PUT path.
+      expect(put.headers['x-amz-meta-filename'], isNull);
+      expect(put.headers['x-amz-meta-encmeta'], isNotNull);
+      final metadata = await _decryptMetadata(put.headers, masterKey);
+      expect(metadata.fileName, 'big.mov');
+      expect(metadata.mimeType, 'video/quicktime');
+      expect(metadata.isVideo, isTrue);
       expect(adapter.requests[2].uri.path, endsWith('_thumb.enc'));
     });
 
@@ -238,4 +257,24 @@ void main() {
       expect(abort.uri.queryParameters, {'uploadId': 'uid-9'});
     });
   });
+}
+
+Future<MediaMetadata> _decryptMetadata(
+  Map<String, dynamic> headers,
+  Uint8List masterKey,
+) async {
+  final crypto = CryptoService();
+  final unwrapped = await unwrapMediaDekFromBase64(
+    crypto,
+    headers['x-amz-meta-dek'] as String,
+    masterKey,
+  );
+  try {
+    return await MediaMetadataCodec(crypto).decryptFromBase64(
+      headers['x-amz-meta-encmeta'] as String,
+      unwrapped.dek,
+    );
+  } finally {
+    crypto.secureFree(unwrapped.dek);
+  }
 }

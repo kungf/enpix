@@ -11,6 +11,8 @@ import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/crypto/media_key_envelope.dart';
+import 'package:enpix/services/crypto/media_metadata.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 import 'package:enpix/services/upload/media_formats.dart';
 
@@ -109,6 +111,7 @@ class CloudMediaRepository implements CloudMediaGateway {
     Future<void> Function(Duration delay) sleep = _defaultSleep,
   })  : _s3 = s3,
         _crypto = crypto,
+        _metadataCodec = MediaMetadataCodec(crypto),
         _sessionMasterKey = sessionMasterKey,
         _store = store,
         _maxAttempts = maxAttempts,
@@ -118,6 +121,7 @@ class CloudMediaRepository implements CloudMediaGateway {
 
   final S3Service _s3;
   final CryptoService _crypto;
+  final MediaMetadataCodec _metadataCodec;
   final Uint8List? Function() _sessionMasterKey;
   final ThumbnailStore? _store;
   final int _maxAttempts;
@@ -222,9 +226,29 @@ class CloudMediaRepository implements CloudMediaGateway {
       throw CloudMediaException('缩略图文件异常过大', cause: media.thumbnailKey);
     }
     final encrypted = await _withRetry(() => _s3.getObject(media.thumbnailKey));
-    final plaintext = await _decrypt(encrypted, dekB64);
-    final mimeType = _nonEmpty(meta[kMetadataMimeType]);
-    final isVideo = _isTruthy(meta[kMetadataIsVideo]) || media.isVideo;
+    final decoded = await _withUnwrappedDek(dekB64, (dek, isVersioned) async {
+      final Uint8List plaintext;
+      try {
+        plaintext = await _crypto.decrypt(encrypted, dek);
+      } on Exception catch (e) {
+        throw CloudMediaException('解密失败', cause: e);
+      }
+      final encodedMeta = _nonEmpty(meta[kEncryptedMetadataHeader]);
+      if (isVersioned && encodedMeta == null) {
+        throw const CloudMediaException('缺少加密元数据');
+      }
+      final metadata = await _decodeEncryptedMetadata(meta, dek);
+      return (plaintext: plaintext, metadata: metadata);
+    });
+    final plaintext = decoded.plaintext;
+    final metadata = decoded.metadata;
+    final mimeType = _nonEmpty(metadata?.mimeType) ??
+        (metadata == null ? _nonEmpty(meta[kMetadataMimeType]) : null) ??
+        _nonEmpty(media.mimeType);
+    final isVideo = (metadata?.isVideo ?? false) ||
+        (metadata == null && _isTruthy(meta[kMetadataIsVideo])) ||
+        media.isVideo ||
+        isVideoMimeType(mimeType);
 
     // Cache write failure must not hide a successful decrypt.
     try {
@@ -278,19 +302,20 @@ class CloudMediaRepository implements CloudMediaGateway {
     S3ObjectHead head,
   ) async {
     final meta = head.metadata;
-    final mimeType = _mimeTypeFor(meta, media);
-    final fileName = _nonEmpty(meta[kMetadataFilename]);
-    final isVideo = _isVideoFor(meta, mimeType, media);
+    final resolved = await _resolveOriginalMetadata(media, head);
     final wrappedDek = meta[kMetadataDek];
-    final expectsPreview = _isTruthy(meta[kMetadataHasPreview]) ||
-        mayNeedJpegPreview(mimeType: mimeType, fileName: fileName);
-    if (!isVideo && wrappedDek != null && expectsPreview) {
+    final expectsPreview = resolved.hasPreview ||
+        mayNeedJpegPreview(
+          mimeType: resolved.mimeType,
+          fileName: resolved.fileName,
+        );
+    if (!resolved.isVideo && wrappedDek != null && expectsPreview) {
       try {
         final preview = await fetchPreview(media, wrappedDek);
         if (preview != null && preview.isNotEmpty) {
           return CloudMediaContent(
             bytes: preview,
-            fileName: fileName,
+            fileName: resolved.fileName,
             hashVerified: false,
             mimeType: 'image/jpeg',
             isVideo: false,
@@ -303,7 +328,7 @@ class CloudMediaRepository implements CloudMediaGateway {
         _log.warning('Preview fetch failed, using original: $e');
       }
     }
-    return _downloadOriginal(media, head);
+    return _downloadOriginal(media, head, resolved: resolved);
   }
 
   /// Downloads and decrypts the JPEG preview object, or null when absent.
@@ -374,9 +399,12 @@ class CloudMediaRepository implements CloudMediaGateway {
 
   Future<CloudMediaContent> _downloadOriginal(
     CloudMedia media,
-    S3ObjectHead head,
-  ) async {
+    S3ObjectHead head, {
+    _ResolvedObjectMetadata? resolved,
+  }) async {
     final meta = head.metadata;
+    final resolvedMeta =
+        resolved ?? await _resolveOriginalMetadata(media, head);
     final dekB64 = meta[kMetadataDek];
     if (dekB64 == null) {
       throw CloudMediaException('云端原始文件缺少解密元数据', cause: media.originalKey);
@@ -397,9 +425,6 @@ class CloudMediaRepository implements CloudMediaGateway {
         '文件过大（超过 ${formatBytes(AppConstants.maxInMemoryDownloadBytes)}），暂不支持打开',
       );
     }
-    final mimeType = _mimeTypeFor(meta, media);
-    final isVideo = _isVideoFor(meta, mimeType, media);
-    final fileName = _nonEmpty(meta[kMetadataFilename]);
 
     final expectedHash = meta[kMetadataHash];
     if (expectedHash == null) {
@@ -407,10 +432,10 @@ class CloudMediaRepository implements CloudMediaGateway {
       _log.warning('No hash metadata for ${media.originalKey}');
       return CloudMediaContent(
         bytes: plaintext,
-        fileName: fileName,
+        fileName: resolvedMeta.fileName,
         hashVerified: false,
-        mimeType: mimeType,
-        isVideo: isVideo,
+        mimeType: resolvedMeta.mimeType,
+        isVideo: resolvedMeta.isVideo,
       );
     }
 
@@ -427,35 +452,87 @@ class CloudMediaRepository implements CloudMediaGateway {
     }
     return CloudMediaContent(
       bytes: plaintext,
-      fileName: fileName,
+      fileName: resolvedMeta.fileName,
       hashVerified: true,
-      mimeType: mimeType,
-      isVideo: isVideo,
+      mimeType: resolvedMeta.mimeType,
+      isVideo: resolvedMeta.isVideo,
     );
   }
 
-  String? _mimeTypeFor(Map<String, String> meta, CloudMedia media) {
-    final fromMeta = _nonEmpty(meta[kMetadataMimeType]);
-    if (fromMeta != null) return fromMeta.toLowerCase();
-    final fromMedia = _nonEmpty(media.mimeType);
-    if (fromMedia != null) return fromMedia.toLowerCase();
-    final fileName = _nonEmpty(meta[kMetadataFilename]);
-    if (fileName == null) return null;
-    return resolveMimeType(
-      isVideo: isVideoFileName(fileName),
-      fileName: fileName,
+  Future<_ResolvedObjectMetadata> _resolveOriginalMetadata(
+    CloudMedia media,
+    S3ObjectHead head,
+  ) async {
+    final meta = head.metadata;
+    final wrappedDek = meta[kMetadataDek];
+    if (wrappedDek == null) {
+      throw CloudMediaException(
+        '云端原始文件缺少解密元数据',
+        cause: media.originalKey,
+      );
+    }
+    final encrypted = await _withUnwrappedDek(
+      wrappedDek,
+      (dek, isVersioned) async {
+        final encodedMeta = _nonEmpty(meta[kEncryptedMetadataHeader]);
+        if (isVersioned && encodedMeta == null) {
+          throw const CloudMediaException('缺少加密元数据');
+        }
+        if (encodedMeta == null) return null;
+        return _decodeEncryptedMetadata(meta, dek);
+      },
     );
+    return _resolveMetadata(meta, encrypted, media);
   }
 
-  bool _isVideoFor(
+  _ResolvedObjectMetadata _resolveMetadata(
     Map<String, String> meta,
-    String? mimeType,
+    MediaMetadata? encrypted,
     CloudMedia media,
   ) {
-    if (_isTruthy(meta[kMetadataIsVideo])) return true;
-    if (isVideoMimeType(mimeType)) return true;
-    if (media.isVideo) return true;
-    return isVideoFileName(_nonEmpty(meta[kMetadataFilename]));
+    final fileName = encrypted != null
+        ? _nonEmpty(encrypted.fileName)
+        : _nonEmpty(meta[kMetadataFilename]);
+    final rawMime = encrypted != null
+        ? _nonEmpty(encrypted.mimeType)
+        : _nonEmpty(meta[kMetadataMimeType]);
+    final declaredIsVideo = encrypted != null
+        ? encrypted.isVideo
+        : _isTruthy(meta[kMetadataIsVideo]);
+    var mimeType =
+        rawMime?.toLowerCase() ?? _nonEmpty(media.mimeType)?.toLowerCase();
+    if (mimeType == null && fileName != null) {
+      mimeType = resolveMimeType(
+        isVideo: isVideoFileName(fileName),
+        fileName: fileName,
+      );
+    }
+    final isVideo = declaredIsVideo ||
+        isVideoMimeType(mimeType) ||
+        media.isVideo ||
+        isVideoFileName(fileName);
+    final hasPreview = encrypted != null
+        ? encrypted.hasPreview
+        : _isTruthy(meta[kMetadataHasPreview]);
+    return _ResolvedObjectMetadata(
+      fileName: fileName,
+      mimeType: mimeType,
+      isVideo: isVideo,
+      hasPreview: hasPreview,
+    );
+  }
+
+  Future<MediaMetadata?> _decodeEncryptedMetadata(
+    Map<String, String> meta,
+    Uint8List dek,
+  ) async {
+    final encoded = _nonEmpty(meta[kEncryptedMetadataHeader]);
+    if (encoded == null) return null;
+    try {
+      return await _metadataCodec.decryptFromBase64(encoded, dek);
+    } on Exception catch (e) {
+      throw CloudMediaException('元数据解密失败', cause: e);
+    }
   }
 
   static bool _isTruthy(String? value) {
@@ -532,7 +609,20 @@ class CloudMediaRepository implements CloudMediaGateway {
     }
   }
 
-  Future<Uint8List> _decrypt(Uint8List encrypted, String wrappedDekB64) async {
+  Future<Uint8List> _decrypt(Uint8List encrypted, String wrappedDekB64) {
+    return _withUnwrappedDek(wrappedDekB64, (dek, _) async {
+      try {
+        return await _crypto.decrypt(encrypted, dek);
+      } on Exception catch (e) {
+        throw CloudMediaException('解密失败', cause: e);
+      }
+    });
+  }
+
+  Future<T> _withUnwrappedDek<T>(
+    String wrappedDekB64,
+    Future<T> Function(Uint8List dek, bool isVersioned) action,
+  ) async {
     final sessionKey = _sessionMasterKey();
     if (sessionKey == null) {
       throw const CloudMediaException('会话已锁定，请先解锁');
@@ -547,18 +637,16 @@ class CloudMediaRepository implements CloudMediaGateway {
       } on Exception catch (e) {
         throw CloudMediaException('解密失败', cause: e);
       }
-      final Uint8List dek;
+      final UnwrappedMediaKey unwrapped;
       try {
-        dek = await _crypto.unwrapKey(wrappedDek, masterKey);
+        unwrapped = await unwrapMediaDek(_crypto, wrappedDek, masterKey);
       } on Exception catch (e) {
         throw CloudMediaException('解密失败', cause: e);
       }
       try {
-        return await _crypto.decrypt(encrypted, dek);
-      } on Exception catch (e) {
-        throw CloudMediaException('解密失败', cause: e);
+        return await action(unwrapped.dek, unwrapped.isVersioned);
       } finally {
-        _crypto.secureFree(dek);
+        _crypto.secureFree(unwrapped.dek);
       }
     } finally {
       _crypto.secureFree(masterKey);
@@ -580,4 +668,18 @@ class CloudMediaRepository implements CloudMediaGateway {
 
   static Future<void> _defaultSleep(Duration delay) =>
       Future<void>.delayed(delay);
+}
+
+class _ResolvedObjectMetadata {
+  const _ResolvedObjectMetadata({
+    this.fileName,
+    this.mimeType,
+    this.isVideo = false,
+    this.hasPreview = false,
+  });
+
+  final String? fileName;
+  final String? mimeType;
+  final bool isVideo;
+  final bool hasPreview;
 }

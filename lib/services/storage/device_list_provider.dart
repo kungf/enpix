@@ -10,7 +10,7 @@ typedef DeviceRegistry = ({String currentDeviceId});
 /// Empty registry value used when S3 is not configured.
 const emptyDeviceRegistry = (currentDeviceId: '');
 
-/// Reads the current device's path ID (e.g. "wyang-iphone8").
+/// Reads the current device's random opaque S3 path ID (UUID v4).
 /// autoDispose + manual invalidate on refresh.
 final deviceListProvider =
     FutureProvider.autoDispose<DeviceRegistry>((ref) async {

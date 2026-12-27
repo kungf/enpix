@@ -146,6 +146,9 @@ Uint8List _keystorePayload() {
 class _FakeDeviceService extends DeviceService {
   @override
   Future<String> getDevicePathId() async => 'test-device';
+
+  @override
+  Future<List<String>> getLegacyDevicePathIds() async => const [];
 }
 
 class _FakePermission implements PhotoPermissionService {

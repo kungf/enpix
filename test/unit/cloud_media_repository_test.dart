@@ -10,6 +10,8 @@ import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/cloud/cloud_media_repository.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/crypto/media_key_envelope.dart';
+import 'package:enpix/services/crypto/media_metadata.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 
 Uint8List _jpeg() => Uint8List.fromList([0xFF, 0xD8, 0xFF, 0x01]);
@@ -142,13 +144,26 @@ CloudMediaRepository _repo({
       sleep: (_) async {},
     );
 
+Future<String> _encryptedMetadata(
+  CryptoService crypto,
+  Uint8List dek,
+  MediaMetadata metadata,
+) =>
+    MediaMetadataCodec(crypto).encryptToBase64(metadata, dek);
+
 Future<({Uint8List jpeg, Map<String, String> head, Uint8List body})>
-    _encryptedThumb(CryptoService crypto, Uint8List master) async {
+    _encryptedThumb(
+  CryptoService crypto,
+  Uint8List master, {
+  bool versioned = false,
+}) async {
   final jpeg = _jpeg();
   final dek = crypto.generateDek();
   final nonce = crypto.generateNonce();
   final encrypted = await crypto.encrypt(jpeg, dek, nonce);
-  final wrapped = await crypto.wrapKey(dek, master);
+  final wrapped = versioned
+      ? await wrapMediaDek(crypto, dek, master)
+      : await crypto.wrapKey(dek, master);
   crypto.secureFree(dek);
   return (
     jpeg: jpeg,
@@ -304,7 +319,7 @@ void main() {
   });
 
   group('viewer content metadata', () {
-    test('returns mime type and video flag from object metadata', () async {
+    test('reads legacy plaintext metadata when no encmeta exists', () async {
       final crypto = CryptoService();
       final master = crypto.generateMasterKey();
       final plain = Uint8List.fromList([4, 5, 6, 7]);
@@ -330,6 +345,259 @@ void main() {
       expect(content.mimeType, 'video/quicktime');
       expect(content.fileName, 'clip.MOV');
       expect(content.hashVerified, isTrue);
+    });
+
+    test('decrypts encrypted metadata and ignores plaintext header spoofing',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final plain = Uint8List.fromList([4, 5, 6, 7]);
+      final dek = crypto.generateDek();
+      final encrypted =
+          await crypto.encrypt(plain, dek, crypto.generateNonce());
+      final wrapped = await wrapMediaDek(crypto, dek, master);
+      final hash = CryptoService.b64Encode(await crypto.hash(plain));
+      final encMeta = await _encryptedMetadata(
+        crypto,
+        dek,
+        const MediaMetadata(
+          fileName: 'private.heic',
+          mimeType: 'image/heic',
+          hasPreview: true,
+        ),
+      );
+      crypto.secureFree(dek);
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-hash': hash,
+          'x-amz-meta-encmeta': encMeta,
+          // Plaintext headers must not override authenticated metadata.
+          'x-amz-meta-filename': 'spoofed.jpg',
+          'x-amz-meta-mimetype': 'image/jpeg',
+          'x-amz-meta-isvideo': 'true',
+        }
+        ..getResult = encrypted;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      final content = await repo.fetchOriginal(_media());
+
+      expect(content.fileName, 'private.heic');
+      expect(content.mimeType, 'image/heic');
+      expect(content.isVideo, isFalse);
+      expect(content.hashVerified, isTrue);
+    });
+
+    test('fetchOriginal rejects tampered encrypted metadata', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final plain = Uint8List.fromList([4, 5, 6, 7]);
+      final dek = crypto.generateDek();
+      final encrypted =
+          await crypto.encrypt(plain, dek, crypto.generateNonce());
+      final wrapped = await wrapMediaDek(crypto, dek, master);
+      final hash = CryptoService.b64Encode(await crypto.hash(plain));
+      final encMeta = await _encryptedMetadata(
+        crypto,
+        dek,
+        const MediaMetadata(fileName: 'private.jpg', mimeType: 'image/jpeg'),
+      );
+      final tampered = CryptoService.b64Decode(encMeta);
+      tampered[tampered.length - 1] ^= 1;
+      crypto.secureFree(dek);
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-hash': hash,
+          'x-amz-meta-encmeta': CryptoService.b64Encode(tampered),
+        }
+        ..getResult = encrypted;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      await expectLater(
+        repo.fetchOriginal(_media()),
+        throwsA(
+          isA<CloudMediaException>().having(
+            (e) => e.message,
+            'message',
+            contains('元数据'),
+          ),
+        ),
+      );
+      expect(s3.getCalls, 0);
+    });
+
+    test('fetchOriginal rejects encrypted metadata without a wrapped DEK',
+        () async {
+      final crypto = CryptoService();
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-encmeta': CryptoService.b64Encode(Uint8List(80)),
+        };
+      final repo = _repo(
+        crypto: crypto,
+        master: crypto.generateMasterKey(),
+        s3: s3,
+      );
+
+      await expectLater(
+        repo.fetchOriginal(_media()),
+        throwsA(isA<CloudMediaException>()),
+      );
+      expect(s3.getCalls, 0);
+    });
+
+    test('rejects stripped or blank encmeta on a v2 original', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final plain = Uint8List.fromList([4, 5, 6, 7]);
+      final dek = crypto.generateDek();
+      final encrypted =
+          await crypto.encrypt(plain, dek, crypto.generateNonce());
+      final wrapped = await wrapMediaDek(crypto, dek, master);
+      final hash = CryptoService.b64Encode(await crypto.hash(plain));
+      crypto.secureFree(dek);
+      final attacks = <Map<String, String>>[
+        {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-hash': hash,
+          'x-amz-meta-filename': 'spoofed.jpg',
+          'x-amz-meta-mimetype': 'image/jpeg',
+        },
+        {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-hash': hash,
+          'x-amz-meta-encmeta': '   ',
+        },
+      ];
+
+      for (final headers in attacks) {
+        final s3 = _FakeS3()
+          ..headResult = headers
+          ..getResult = encrypted;
+        final repo = _repo(crypto: crypto, master: master, s3: s3);
+        final matcher = throwsA(
+          isA<CloudMediaException>().having(
+            (e) => e.message,
+            'message',
+            contains('缺少加密元数据'),
+          ),
+        );
+
+        await expectLater(repo.fetchOriginal(_media()), matcher);
+        await expectLater(repo.fetchViewerContent(_media()), matcher);
+        expect(s3.getCalls, 0);
+      }
+    });
+
+    test('fetchViewerContent uses encrypted metadata to find the preview',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final preview = _jpeg();
+      final previewHash = CryptoService.b64Encode(await crypto.hash(preview));
+      final originalDek = crypto.generateDek();
+      final wrappedOriginal = await wrapMediaDek(crypto, originalDek, master);
+      final encryptedPreview = await crypto.encrypt(
+        preview,
+        originalDek,
+        crypto.generateNonce(),
+      );
+      final encMeta = await _encryptedMetadata(
+        crypto,
+        originalDek,
+        const MediaMetadata(
+          fileName: 'IMG_0001.HEIC',
+          mimeType: 'image/heic',
+          hasPreview: true,
+        ),
+      );
+      final originalHead = {
+        'x-amz-meta-dek': CryptoService.b64Encode(wrappedOriginal),
+        'x-amz-meta-encmeta': encMeta,
+      };
+      final s3 = _FakeS3()
+        ..headQueue = [
+          originalHead,
+          {'x-amz-meta-hash': previewHash},
+        ]
+        ..getResult = encryptedPreview;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      final content = await repo.fetchViewerContent(_media());
+
+      expect(content.bytes, preview);
+      expect(content.fileName, 'IMG_0001.HEIC');
+      expect(content.mimeType, 'image/jpeg');
+      expect(content.isVideo, isFalse);
+      crypto.secureFree(originalDek);
+    });
+
+    test('fetchViewerContent skips preview for encrypted video metadata',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final plain = Uint8List.fromList([9, 8, 7, 6]);
+      final dek = crypto.generateDek();
+      final encrypted =
+          await crypto.encrypt(plain, dek, crypto.generateNonce());
+      final wrapped = await wrapMediaDek(crypto, dek, master);
+      final hash = CryptoService.b64Encode(await crypto.hash(plain));
+      final encMeta = await _encryptedMetadata(
+        crypto,
+        dek,
+        const MediaMetadata(
+          fileName: 'clip.MOV',
+          mimeType: 'video/quicktime',
+          isVideo: true,
+          hasPreview: true,
+        ),
+      );
+      crypto.secureFree(dek);
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-hash': hash,
+          'x-amz-meta-encmeta': encMeta,
+        }
+        ..getResult = encrypted;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      final content = await repo.fetchViewerContent(_media());
+
+      expect(content.bytes, plain);
+      expect(content.fileName, 'clip.MOV');
+      expect(content.mimeType, 'video/quicktime');
+      expect(content.isVideo, isTrue);
+      expect(content.hashVerified, isTrue);
+      expect(s3.headCalls, 1);
+      expect(s3.getKeys, ['enpix/dev/files/20260307/abc.enc']);
+    });
+
+    test('fetchViewerContent rejects tampered encrypted metadata', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final dek = crypto.generateDek();
+      final wrapped = await wrapMediaDek(crypto, dek, master);
+      crypto.secureFree(dek);
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-encmeta': CryptoService.b64Encode(Uint8List(80)),
+        };
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      await expectLater(
+        repo.fetchViewerContent(_media()),
+        throwsA(
+          isA<CloudMediaException>().having(
+            (e) => e.message,
+            'message',
+            contains('元数据'),
+          ),
+        ),
+      );
+      expect(s3.getCalls, 0);
     });
 
     test('fetchViewerContent prefers the JPEG preview for HEIC originals',
@@ -512,9 +780,10 @@ void main() {
         () async {
       final crypto = CryptoService();
       final master = crypto.generateMasterKey();
+      final wrapped = await crypto.wrapKey(crypto.generateDek(), master);
       final s3 = _FakeS3()
         ..headResult = {
-          'x-amz-meta-dek': CryptoService.b64Encode(Uint8List(72)),
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
         }
         ..headContentLength = AppConstants.maxInMemoryDownloadBytes + 1024;
       final repo = _repo(crypto: crypto, master: master, s3: s3);
@@ -576,6 +845,114 @@ void main() {
     final record = store.savedRecords['abc']!;
     expect(record.isVideo, isTrue);
     expect(record.mimeType, 'video/quicktime');
+  });
+
+  test('loadThumbnail decrypts encrypted video metadata into the cache',
+      () async {
+    final crypto = CryptoService();
+    final master = crypto.generateMasterKey();
+    final thumb = await _encryptedThumb(crypto, master, versioned: true);
+    final wrapped = CryptoService.b64Decode(thumb.head['x-amz-meta-dek']!);
+    final unwrapped = await unwrapMediaDek(crypto, wrapped, master);
+    final encMeta = await _encryptedMetadata(
+      crypto,
+      unwrapped.dek,
+      const MediaMetadata(mimeType: 'video/quicktime', isVideo: true),
+    );
+    crypto.secureFree(unwrapped.dek);
+    final s3 = _FakeS3()
+      ..headResult = {
+        'x-amz-meta-dek': thumb.head['x-amz-meta-dek']!,
+        'x-amz-meta-encmeta': encMeta,
+      }
+      ..getResult = thumb.body;
+    final store = _FakeStore();
+    final repo = _repo(crypto: crypto, master: master, s3: s3, store: store);
+
+    await repo.loadThumbnail(_media());
+
+    final record = store.savedRecords['abc']!;
+    expect(record.isVideo, isTrue);
+    expect(record.mimeType, 'video/quicktime');
+  });
+
+  test('loadThumbnail ignores spoofed legacy headers with encmeta', () async {
+    final crypto = CryptoService();
+    final master = crypto.generateMasterKey();
+    final thumb = await _encryptedThumb(crypto, master, versioned: true);
+    final wrapped = CryptoService.b64Decode(thumb.head['x-amz-meta-dek']!);
+    final unwrapped = await unwrapMediaDek(crypto, wrapped, master);
+    final encMeta = await _encryptedMetadata(
+      crypto,
+      unwrapped.dek,
+      const MediaMetadata(mimeType: 'image/jpeg', isVideo: false),
+    );
+    crypto.secureFree(unwrapped.dek);
+    final s3 = _FakeS3()
+      ..headResult = {
+        'x-amz-meta-dek': thumb.head['x-amz-meta-dek']!,
+        'x-amz-meta-encmeta': encMeta,
+        'x-amz-meta-mimetype': 'video/quicktime',
+        'x-amz-meta-isvideo': 'true',
+      }
+      ..getResult = thumb.body;
+    final store = _FakeStore();
+    final repo = _repo(crypto: crypto, master: master, s3: s3, store: store);
+
+    await repo.loadThumbnail(_media());
+
+    final record = store.savedRecords['abc']!;
+    expect(record.isVideo, isFalse);
+    expect(record.mimeType, 'image/jpeg');
+  });
+
+  test('loadThumbnail rejects tampered encrypted metadata', () async {
+    final crypto = CryptoService();
+    final master = crypto.generateMasterKey();
+    final thumb = await _encryptedThumb(crypto, master, versioned: true);
+    final s3 = _FakeS3()
+      ..headResult = {
+        'x-amz-meta-dek': thumb.head['x-amz-meta-dek']!,
+        'x-amz-meta-encmeta': CryptoService.b64Encode(Uint8List(80)),
+      }
+      ..getResult = thumb.body;
+    final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+    await expectLater(
+      repo.loadThumbnail(_media()),
+      throwsA(isA<CloudMediaException>()),
+    );
+  });
+
+  test('loadThumbnail rejects stripped encmeta on a v2 thumbnail', () async {
+    final crypto = CryptoService();
+    final master = crypto.generateMasterKey();
+    final thumb = await _encryptedThumb(crypto, master, versioned: true);
+
+    for (final encMeta in <String?>[null, '   ']) {
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': thumb.head['x-amz-meta-dek']!,
+          if (encMeta != null) 'x-amz-meta-encmeta': encMeta,
+          'x-amz-meta-mimetype': 'video/quicktime',
+          'x-amz-meta-isvideo': 'true',
+        }
+        ..getResult = thumb.body;
+      final store = _FakeStore();
+      final repo = _repo(crypto: crypto, master: master, s3: s3, store: store);
+
+      await expectLater(
+        repo.loadThumbnail(_media()),
+        throwsA(
+          isA<CloudMediaException>().having(
+            (e) => e.message,
+            'message',
+            contains('缺少加密元数据'),
+          ),
+        ),
+      );
+      expect(store.savedRecords, isEmpty);
+    }
   });
 
   test('listThumbnails merges cached video metadata into listed items',

@@ -40,15 +40,16 @@
 │                         MinIO / S3                                   │
 │                                                                     │
 │  bucket/                                                            │
-│  ├── {kek指纹}/files/2026/06/27/{uuid}.enc    ← 加密照片           │
-│  ├── {kek指纹}/files/2026/06/27/{uuid}.enc    ← 加密视频           │
-│  └── {kek指纹}/files/2026/06/26/{uuid}.enc                         │
+│  ├── {随机设备UUID}/files/2026/06/27/{hash}.enc  ← 加密照片          │
+│  ├── {随机设备UUID}/files/2026/06/27/{hash}.enc  ← 加密视频          │
+│  └── {随机设备UUID}/files/2026/06/26/{hash}.enc                    │
 │                                                                     │
 │  每个 .enc 文件的 S3 metadata:                                      │
-│    x-amz-meta-dek:   <KEK加密的DEK>                                 │
-│    x-amz-meta-nonce: <加密用nonce>                                   │
-│    x-amz-meta-hash:  <原文BLAKE2b哈希>                               │
-│    x-amz-meta-filename: <原始文件名>                                 │
+│    x-amz-meta-dek:     <Master Key 包裹的 DEK>                       │
+│    x-amz-meta-nonce:   <加密用 nonce>                                │
+│    x-amz-meta-hash:    <原文 BLAKE2b 哈希>                           │
+│    x-amz-meta-encmeta: <用对象 DEK 加密的元数据 JSON>                 │
+│    Content-Type:       application/octet-stream                     │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -295,19 +296,26 @@ SettingsScreen
 ## 九、S3 路径规范
 
 ```
-/{bucket}/{kek指纹前12位}/
-  files/
-    {yyyy}/{mm}/{dd}/
-      {uuid_v7}.enc          ← 加密照片/视频
-  thumbs/
-    {uuid_v7}.enc            ← 加密缩略图 (可选)
+/{bucket}/enpix/{随机设备UUID}/
+  files/{YYYYMMDD}/{fileId}.enc           ← 加密照片/视频
+  thumbs/{YYYYMMDD}/{fileId}_thumb.enc    ← 加密缩略图
+  previews/{YYYYMMDD}/{fileId}_preview.enc ← 加密 JPEG 预览（HEIC/RAW/视频封面等）
 
 每个 .enc 的 S3 Object Metadata:
-  x-amz-meta-dek:      base64(wrapped_DEK)     ← KEK加密的DEK
-  x-amz-meta-nonce:    base64(nonce)            ← 加密随机数
-  x-amz-meta-hash:     base64(BLAKE2b_plaintext) ← 原文哈希
-  x-amz-meta-filename: 原始文件名
-  Content-Type:        image/jpeg | video/mp4 | ...
+  x-amz-meta-dek:     base64(wrapped_DEK)      ← Master Key 包裹的 DEK
+  x-amz-meta-nonce:   base64(nonce)            ← 加密随机数
+  x-amz-meta-hash:    base64(BLAKE2b_plaintext) ← 原文哈希
+  x-amz-meta-encmeta: base64(encrypted metadata) ← 对象 DEK 加密的 JSON
+                      {v, filename?, mimetype?, isvideo, haspreview}
+  Content-Type:       application/octet-stream
+
+新上传对象的 wrapped DEK 明文包含认证版本标记（v2 + 32 字节 DEK）；
+读取端据此拒绝“删除 encmeta 后降级使用明文 metadata”的攻击。
+旧版本对象（旧设备名前缀 + 原始 32 字节 wrapped DEK + 明文 metadata）仍可被
+列出、读取和删除，但不会回写或迁移。
+
+S3 仍可见的残留结构信息：对象大小、拍摄日期、内容哈希、随机设备前缀、
+独立 preview 对象是否存在。旧版本留下的明文 debug 错误报告也不会自动清理。
 ```
 
 ---

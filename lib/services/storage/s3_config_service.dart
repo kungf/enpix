@@ -51,6 +51,7 @@ class S3ConfigService {
     // KEK fingerprint which changes and would orphan uploaded photos.
     final pathPrefix = await _creds.getPathPrefix();
     final deviceId = await _devices.getDevicePathId();
+    final legacyDeviceIds = await _devices.getLegacyDevicePathIds();
 
     _s3.configure(
       StorageConfig(
@@ -64,6 +65,7 @@ class S3ConfigService {
       kekFingerprint: pathPrefix,
       deviceId: deviceId,
     );
+    _s3.setLegacyDeviceIds(legacyDeviceIds);
     _log.info('S3 configured: $endpointUrl / $bucketName');
     return S3ConfigResult.configured;
   }
