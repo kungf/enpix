@@ -108,7 +108,7 @@ void main() {
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
 
-      expect(find.text('上传配置'), findsOneWidget);
+      expect(find.text('自动备份'), findsWidgets);
       expect(find.text('本地清理 (TTL)'), findsOneWidget);
       expect(find.text('S3 存储配置'), findsOneWidget);
 

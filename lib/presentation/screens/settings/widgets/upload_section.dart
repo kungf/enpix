@@ -6,7 +6,8 @@ import 'package:enpix/presentation/shared/widgets/enpix_section.dart';
 import 'package:enpix/services/settings/upload_settings.dart';
 import 'package:enpix/services/settings/upload_settings_provider.dart';
 
-/// Upload configuration section - delay threshold, WiFi-only toggle.
+/// Auto-backup configuration: master switch, Wi-Fi/charging conditions,
+/// and the optional age threshold for older photos only.
 ///
 /// State is persisted via [uploadSettingsProvider] (Keychain JSON) and written
 /// through immediately on every change.
@@ -19,31 +20,45 @@ class UploadSection extends ConsumerWidget {
     final notifier = ref.read(uploadSettingsProvider.notifier);
 
     return EnpixSection(
-      header: '上传配置',
-      footer: '仅上传拍摄时间超过阈值的照片，0 为不限',
+      header: '自动备份',
+      footer: '自动备份会在 Wi-Fi 和充电条件满足时增量上传新照片；关闭后仍可手动备份。',
       children: [
         SwitchListTile(
-          title: const Text('上传阈值'),
+          title: const Text('自动备份'),
           subtitle: Text(
-            settings.thresholdEnabled
-                ? (settings.thresholdValue == 0
-                    ? '不限'
-                    : '仅上传 ${settings.thresholdValue.toInt()} ${settings.unitHours ? '小时' : '天'}前拍摄的照片')
-                : '已禁用',
+            settings.autoBackupEnabled ? '新照片会自动加密备份' : '已关闭 · 仅手动备份',
           ),
+          value: settings.autoBackupEnabled,
+          onChanged: notifier.setAutoBackupEnabled,
+        ),
+        SwitchListTile(
+          title: const Text('仅 Wi-Fi 时备份'),
+          value: settings.wifiOnly,
+          onChanged: notifier.setWifiOnly,
+        ),
+        SwitchListTile(
+          title: const Text('充电时备份'),
+          value: settings.chargeOnly,
+          onChanged: notifier.setChargeOnly,
+        ),
+        const Divider(indent: AppSpacing.lg),
+        SwitchListTile(
+          title: const Text('仅备份旧照片'),
+          subtitle: Text(_thresholdSubtitle(settings)),
           value: settings.thresholdEnabled,
           onChanged: notifier.setThresholdEnabled,
         ),
         if (settings.thresholdEnabled)
           _buildDelaySlider(context, settings, notifier),
-        const Divider(indent: AppSpacing.lg),
-        SwitchListTile(
-          title: const Text('仅 WiFi 上传'),
-          value: settings.wifiOnly,
-          onChanged: notifier.setWifiOnly,
-        ),
       ],
     );
+  }
+
+  String _thresholdSubtitle(UploadSettings settings) {
+    if (!settings.thresholdEnabled) return '已禁用';
+    if (settings.thresholdValue == 0) return '不限';
+    final unit = settings.unitHours ? '小时' : '天';
+    return '仅备份 ${settings.thresholdValue.toInt()} $unit前拍摄的照片';
   }
 
   Widget _buildDelaySlider(

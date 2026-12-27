@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -10,89 +12,111 @@ import 'package:enpix/services/settings/upload_settings_provider.dart';
 
 class _MockSecureStorage extends Mock implements FlutterSecureStorage {}
 
-/// Verifies the Phase 2.4 deliverable: UploadSection writes through to the
-/// uploadSettingsProvider (Keychain persistence) on every change and the new
-/// state is reflected in the UI.
+/// Verifies the auto-backup settings section writes through to the
+/// uploadSettingsProvider (Keychain persistence) and reflects new defaults.
 void main() {
   late _MockSecureStorage storage;
+  late Map<String, String> backing;
 
   setUp(() {
+    backing = {};
     storage = _MockSecureStorage();
-    // Notifier loads on construction; default to "no stored settings".
-    when(() => storage.read(key: any(named: 'key')))
-        .thenAnswer((_) async => null);
-    // Writes are fire-and-forget from the UI; absorb them so no platform
-    // channel is touched.
+    when(() => storage.read(key: any(named: 'key'))).thenAnswer(
+      (inv) async => backing[inv.namedArguments[#key] as String],
+    );
     when(
       () => storage.write(
         key: any(named: 'key'),
         value: any(named: 'value'),
       ),
-    ).thenAnswer((_) async {});
+    ).thenAnswer((inv) async {
+      final key = inv.namedArguments[#key] as String;
+      final value = inv.namedArguments[#value] as String?;
+      if (value == null) {
+        backing.remove(key);
+      } else {
+        backing[key] = value;
+      }
+    });
   });
 
-  testWidgets(
-    'toggling WiFi-only writes through to the notifier and reflects in the UI',
-    (tester) async {
-      // EnpixSection wraps SwitchListTiles in a colored DecoratedBox, which
-      // Flutter flags as hiding ink splashes - a pre-existing cosmetic
-      // warning, not behavior under test. Capture FlutterErrors and only fail
-      // on unexpected ones.
-      final previousOnError = FlutterError.onError;
-      final flutterErrors = <FlutterErrorDetails>[];
-      FlutterError.onError = flutterErrors.add;
-      addTearDown(() {
-        FlutterError.onError = previousOnError;
-        final unexpected = flutterErrors
-            .where((e) => !e.toString().contains('may be invisible'))
-            .toList();
-        expect(unexpected, isEmpty, reason: '$unexpected');
-      });
-
-      final container = ProviderContainer(
-        overrides: [
-          uploadSettingsProvider.overrideWith(
-            (ref) => UploadSettingsNotifier(storage),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
-
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: MaterialApp(
-            theme: AppTheme.lightTheme,
-            home: const Scaffold(body: UploadSection()),
-          ),
+  Future<ProviderContainer> pumpUploadSection(WidgetTester tester) async {
+    final container = ProviderContainer(
+      overrides: [
+        uploadSettingsProvider.overrideWith(
+          (ref) => UploadSettingsNotifier(storage),
         ),
-      );
-      // Let the notifier's async _load() settle.
-      await tester.pump();
+      ],
+    );
+    addTearDown(container.dispose);
 
-      // Default state: WiFi-only on (see UploadSettings defaults).
-      expect(container.read(uploadSettingsProvider).wifiOnly, isTrue);
-
-      // Tap the "仅 WiFi 上传" SwitchListTile to turn it off.
-      await tester.tap(find.widgetWithText(SwitchListTile, '仅 WiFi 上传'));
-      await tester.pumpAndSettle();
-
-      // Persisted (write invoked) + reflected (notifier state + switch off).
-      verify(
-        () => storage.write(
-          key: any(named: 'key'),
-          value: any(named: 'value'),
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const Scaffold(body: UploadSection()),
         ),
-      ).called(greaterThanOrEqualTo(1));
-      expect(container.read(uploadSettingsProvider).wifiOnly, isFalse);
+      ),
+    );
+    // Let the notifier's async _load() settle.
+    await tester.pump();
+    return container;
+  }
 
-      final sw = tester.widget<Switch>(
+  Switch switchFor(WidgetTester tester, String title) => tester.widget<Switch>(
         find.descendant(
-          of: find.widgetWithText(SwitchListTile, '仅 WiFi 上传'),
+          of: find.widgetWithText(SwitchListTile, title),
           matching: find.byType(Switch),
         ),
       );
-      expect(sw.value, isFalse);
-    },
-  );
+
+  testWidgets('shows auto backup switches with To-C defaults', (tester) async {
+    await pumpUploadSection(tester);
+
+    expect(find.widgetWithText(SwitchListTile, '自动备份'), findsOneWidget);
+    expect(find.widgetWithText(SwitchListTile, '仅 Wi-Fi 时备份'), findsOneWidget);
+    expect(find.widgetWithText(SwitchListTile, '充电时备份'), findsOneWidget);
+    expect(find.widgetWithText(SwitchListTile, '仅备份旧照片'), findsOneWidget);
+    expect(switchFor(tester, '自动备份').value, isTrue);
+    expect(switchFor(tester, '仅 Wi-Fi 时备份').value, isTrue);
+    expect(switchFor(tester, '充电时备份').value, isTrue);
+    expect(switchFor(tester, '仅备份旧照片').value, isFalse);
+    expect(find.byType(Slider), findsNothing);
+  });
+
+  testWidgets('toggling auto backup writes through and reflects in UI', (
+    tester,
+  ) async {
+    final container = await pumpUploadSection(tester);
+
+    await tester.tap(find.widgetWithText(SwitchListTile, '自动备份'));
+    await tester.pumpAndSettle();
+
+    expect(container.read(uploadSettingsProvider).autoBackupEnabled, isFalse);
+    expect(switchFor(tester, '自动备份').value, isFalse);
+    expect(find.text('已关闭 · 仅手动备份'), findsOneWidget);
+    final saved =
+        jsonDecode(backing['upload_settings']!) as Map<String, dynamic>;
+    expect(saved['autoBackupEnabled'], isFalse);
+  });
+
+  testWidgets('toggling charge-only and Wi-Fi persist independently', (
+    tester,
+  ) async {
+    final container = await pumpUploadSection(tester);
+
+    await tester.tap(find.widgetWithText(SwitchListTile, '充电时备份'));
+    await tester.pumpAndSettle();
+    expect(container.read(uploadSettingsProvider).chargeOnly, isFalse);
+
+    await tester.tap(find.widgetWithText(SwitchListTile, '仅 Wi-Fi 时备份'));
+    await tester.pumpAndSettle();
+    expect(container.read(uploadSettingsProvider).wifiOnly, isFalse);
+
+    final saved =
+        jsonDecode(backing['upload_settings']!) as Map<String, dynamic>;
+    expect(saved['chargeOnly'], isFalse);
+    expect(saved['wifiOnly'], isFalse);
+  });
 }

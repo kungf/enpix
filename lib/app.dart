@@ -15,6 +15,8 @@ import 'services/crypto/keystore_sync.dart';
 import 'services/providers.dart';
 import 'services/session/session_lock.dart';
 import 'services/storage/s3_config_service.dart';
+import 'services/upload/auto_backup_providers.dart';
+import 'services/upload/auto_backup_scheduler.dart';
 
 /// Root widget of the Enpix app.
 ///
@@ -180,6 +182,7 @@ class MainScreen extends ConsumerStatefulWidget {
 class _MainScreenState extends ConsumerState<MainScreen> {
   final _log = Logger('MainScreen');
   late final BackupKeepalive _backupKeepalive;
+  late final AutoBackupScheduler _autoBackupScheduler;
   int _currentIndex = 0;
 
   @override
@@ -202,11 +205,16 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       backupManagerProvider,
       (_, next) => _backupKeepalive.onTaskChanged(next),
     );
+    // Automatic incremental backups — evaluates on resume, new photos,
+    // settings/session changes and backup completion.
+    _autoBackupScheduler = ref.read(autoBackupSchedulerProvider.notifier);
+    _autoBackupScheduler.attach(WidgetsBinding.instance);
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
   }
 
   @override
   void dispose() {
+    _autoBackupScheduler.detach(WidgetsBinding.instance);
     _backupKeepalive.detach(WidgetsBinding.instance);
     super.dispose();
   }

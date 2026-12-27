@@ -83,6 +83,7 @@ final backupManagerProvider =
     ref.watch(s3ServiceProvider),
     ref.watch(deviceServiceProvider),
     ref.watch(networkGuardProvider),
+    readSettings: () => ref.read(uploadSettingsProvider),
   );
 });
 

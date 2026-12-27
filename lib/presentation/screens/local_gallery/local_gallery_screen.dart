@@ -13,11 +13,14 @@ import 'package:enpix/presentation/shared/widgets/enpix_error_state.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_progress.dart';
 import 'package:enpix/presentation/shared/widgets/photo_viewer.dart';
 import 'package:enpix/presentation/shared/widgets/selection_action_bar.dart';
+import 'package:enpix/presentation/shared/widgets/auto_backup_banner.dart';
 import 'package:enpix/presentation/shared/widgets/backup_progress_widgets.dart';
 import 'package:enpix/presentation/screens/settings/dialogs/unlock_and_reset_dialogs.dart';
 import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/presentation/shared/utils/format_duration.dart';
 import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
+import 'package:enpix/services/upload/auto_backup_providers.dart';
+import 'package:enpix/services/upload/auto_backup_scheduler.dart';
 import 'package:enpix/services/upload/backup_task.dart';
 
 /// Local photo browser — device photos grouped by day.
@@ -558,6 +561,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
       child: CustomScrollView(
         controller: _scrollCtrl,
         slivers: [
+          const _AutoBackupBannerSliver(),
           SliverToBoxAdapter(
             child: _TypeFilter(
               current: _filter,
@@ -622,6 +626,22 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
 }
 
 // ── Data model ──
+
+/// Watches only the auto-backup waiting slice so scheduler transitions do
+/// not rebuild the entire gallery scaffold.
+class _AutoBackupBannerSliver extends ConsumerWidget {
+  const _AutoBackupBannerSliver();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(
+      autoBackupSchedulerProvider.select(
+        (s) => s.isWaiting ? s : const AutoBackupState(),
+      ),
+    );
+    return SliverToBoxAdapter(child: AutoBackupBanner(state: state));
+  }
+}
 
 class _DaySection {
   final String dateKey;

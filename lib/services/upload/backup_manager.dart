@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +7,7 @@ import 'package:photo_manager/photo_manager.dart';
 import '../crypto/credential_service.dart';
 import '../device_service.dart';
 import '../network/network_guard.dart';
+import '../settings/upload_settings.dart';
 import '../storage/s3_service.dart';
 import '../cache/thumbnail_record.dart';
 import '../cache/thumbnail_store.dart';
@@ -26,9 +28,13 @@ class BackupManager extends StateNotifier<BackupTask> {
   final S3Service _s3;
   final DeviceService _deviceService;
   final NetworkGuard _networkGuard;
+  final UploadSettings Function() _readSettings;
   final DateTime Function() _now;
 
   bool _cancelled = false;
+  Completer<void>? _activeRun;
+
+  static UploadSettings _defaultSettings() => const UploadSettings();
 
   BackupManager(
     this._uploader,
@@ -38,24 +44,67 @@ class BackupManager extends StateNotifier<BackupTask> {
     this._s3,
     this._deviceService,
     this._networkGuard, {
+    UploadSettings Function()? readSettings,
     DateTime Function()? now,
-  })  : _now = now ?? DateTime.now,
+  })  : _readSettings = readSettings ?? _defaultSettings,
+        _now = now ?? DateTime.now,
         super(BackupTask(startedAt: DateTime.now()));
 
-  /// Start a force-full backup — re-uploads everything regardless of S3 state.
-  Future<void> startForceFull() async {
-    await _startFull(force: true);
+  bool get _hasActiveSession =>
+      _credService.isSessionActive && _credService.sessionMasterKey != null;
+
+  List<AssetEntity> _filterByAge(List<AssetEntity> assets) {
+    final settings = _readSettings();
+    if (!settings.thresholdEnabled || settings.thresholdValue <= 0) {
+      return assets;
+    }
+    final now = _now();
+    return assets
+        .where((a) => settings.allowsCreationDate(a.createDateTime, now: now))
+        .toList();
   }
+
+  Future<void> _trackRun(Future<void> Function() body) async {
+    if (state.isRunning) {
+      _log.warning('Backup already running, ignoring');
+      return;
+    }
+    final run = Completer<void>();
+    _activeRun = run;
+    try {
+      await body();
+    } finally {
+      if (identical(_activeRun, run)) _activeRun = null;
+      if (!run.isCompleted) run.complete();
+    }
+  }
+
+  /// Start a force-full backup — re-uploads everything regardless of S3 state.
+  Future<void> startForceFull() =>
+      _trackRun(() => _startFull(force: true, uploadErrorReport: true));
 
   /// Start a backup with full scan (incremental).
   /// Uses local manifest to find boundary — uploads all photos newer than the first uploaded one.
-  Future<void> startFull() async {
-    await _startFull(force: false);
-  }
+  Future<void> startFull({bool uploadErrorReport = true}) => _trackRun(
+        () => _startFull(force: false, uploadErrorReport: uploadErrorReport),
+      );
 
-  Future<void> _startFull({required bool force}) async {
+  Future<void> _startFull({
+    required bool force,
+    required bool uploadErrorReport,
+  }) async {
     if (state.isRunning) {
       _log.warning('Backup already running, ignoring');
+      return;
+    }
+
+    if (!_hasActiveSession) {
+      _log.warning('Session not active — backup aborted');
+      state = state.copyWith(
+        status: BackupStatus.stopped,
+        completedAt: DateTime.now(),
+        currentFileName: null,
+      );
       return;
     }
 
@@ -100,7 +149,8 @@ class BackupManager extends StateNotifier<BackupTask> {
       page++;
     }
 
-    if (_cancelled) {
+    if (_cancelled || !_hasActiveSession) {
+      if (!_hasActiveSession) _log.warning('Session locked during scan');
       state = state.copyWith(
         status: BackupStatus.stopped,
         completedAt: DateTime.now(),
@@ -111,11 +161,12 @@ class BackupManager extends StateNotifier<BackupTask> {
     // Find pending photos using manifest.
     // Scan all photos, collect those not in manifest.
     // This handles gaps from old time-based code or interrupted backups.
+    final eligibleAssets = _filterByAge(allAssets);
     final pending = <AssetEntity>[];
     if (force) {
-      pending.addAll(allAssets);
+      pending.addAll(eligibleAssets);
     } else {
-      for (final asset in allAssets) {
+      for (final asset in eligibleAssets) {
         if (!await _tracker.isUploaded(asset.id)) {
           pending.add(asset);
         }
@@ -126,13 +177,26 @@ class BackupManager extends StateNotifier<BackupTask> {
     final toUpload = pending.reversed.toList();
 
     _log.info('Found ${toUpload.length} new photos to backup');
-    await _doBackup(toUpload);
+    await _doBackup(toUpload, uploadErrorReport: uploadErrorReport);
   }
 
   /// Start a backup with a pre-loaded list of assets.
-  Future<void> start(List<AssetEntity> assets) async {
+  Future<void> start(List<AssetEntity> assets) =>
+      _trackRun(() => _startAssets(assets));
+
+  Future<void> _startAssets(List<AssetEntity> assets) async {
     if (state.isRunning) {
       _log.warning('Backup already running, ignoring');
+      return;
+    }
+
+    if (!_hasActiveSession) {
+      _log.warning('Session not active — backup aborted');
+      state = state.copyWith(
+        status: BackupStatus.stopped,
+        completedAt: DateTime.now(),
+        currentFileName: null,
+      );
       return;
     }
 
@@ -142,19 +206,36 @@ class BackupManager extends StateNotifier<BackupTask> {
     final deviceId = await _deviceService.getDevicePathId();
     _s3.setDeviceId(deviceId);
 
-    // Pre-filter: remove already-uploaded assets.
+    // Pre-filter: remove already-uploaded or age-excluded assets.
+    final settings = _readSettings();
+    final now = _now();
     final pending = <AssetEntity>[];
     for (final asset in assets) {
+      if (!settings.allowsCreationDate(asset.createDateTime, now: now)) {
+        continue;
+      }
       if (!await _tracker.isUploaded(asset.id)) {
         pending.add(asset);
       }
     }
 
-    await _doBackup(pending);
+    await _doBackup(pending, uploadErrorReport: true);
   }
 
   /// Core backup loop.
-  Future<void> _doBackup(List<AssetEntity> pending) async {
+  Future<void> _doBackup(
+    List<AssetEntity> pending, {
+    required bool uploadErrorReport,
+  }) async {
+    if (!_hasActiveSession) {
+      _log.warning('Session not active — backup aborted');
+      state = state.copyWith(
+        status: BackupStatus.stopped,
+        completedAt: DateTime.now(),
+        currentFileName: null,
+      );
+      return;
+    }
     final totalSkipped = await _tracker.uploadedCount;
 
     state = BackupTask(
@@ -175,6 +256,11 @@ class BackupManager extends StateNotifier<BackupTask> {
     const concurrency = 3;
     var i = 0;
     while (i < pending.length && !_cancelled) {
+      if (!_hasActiveSession) {
+        _log.warning('Session locked mid-backup — stopping');
+        _cancelled = true;
+        break;
+      }
       // WiFi-only gate: pause (state → waitingForWifi) until WiFi returns.
       // Returns false if the user stopped the backup while waiting.
       if (!await _waitForAllowedNetwork()) break;
@@ -185,7 +271,7 @@ class BackupManager extends StateNotifier<BackupTask> {
       );
 
       for (final r in results) {
-        if (r == null) break; // cancelled
+        if (r == null || _cancelled) break; // cancelled
         if (r.success) {
           await _tracker.markUploaded(r.assetId, sizeBytes: r.size);
           if (r.remoteExists) {
@@ -256,7 +342,10 @@ class BackupManager extends StateNotifier<BackupTask> {
 
     // Upload error report to S3 debug directory if there were failures.
     // Errors here are non-fatal — log but don't crash the backup.
-    if (errors.isNotEmpty && !_cancelled) {
+    if (errors.isNotEmpty &&
+        !_cancelled &&
+        uploadErrorReport &&
+        _hasActiveSession) {
       try {
         await _uploadErrorReport(errors, completed, failed, skipped);
       } catch (e, st) {
@@ -354,6 +443,21 @@ class BackupManager extends StateNotifier<BackupTask> {
     _log.info('Backup stopped by user');
   }
 
+  /// Stops the current backup and waits until its loop exits so callers
+  /// can safely purge caches and keys afterwards.
+  Future<void> stopAndWait({
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final run = _activeRun;
+    if (run == null) return;
+    stop();
+    try {
+      await run.future.timeout(timeout);
+    } on TimeoutException {
+      _log.warning('Timed out waiting for backup to stop');
+    }
+  }
+
   /// Reset to idle state.
   void reset() {
     if (state.isRunning) return;
@@ -364,6 +468,10 @@ class BackupManager extends StateNotifier<BackupTask> {
   /// Designed to run concurrently via [Future.wait] for throughput.
   Future<_AssetResult?> _processAsset(AssetEntity asset) async {
     if (_cancelled) return null;
+    if (!_hasActiveSession) {
+      _cancelled = true;
+      return null;
+    }
 
     final label = asset.title?.isNotEmpty == true ? asset.title! : asset.id;
     final fileName = label.length > 40 ? '${label.substring(0, 40)}...' : label;
@@ -401,8 +509,17 @@ class BackupManager extends StateNotifier<BackupTask> {
     }
 
     if (_cancelled) return null;
+    final sessionKey = _credService.sessionMasterKey;
+    if (sessionKey == null || !_credService.isSessionActive) {
+      _log.warning('Session locked — aborting upload of $fileName');
+      _cancelled = true;
+      return null;
+    }
 
-    // Upload — passes cancellation flag for mid-flight abort.
+    // Upload — passes cancellation flag for mid-flight abort. Never hand
+    // out the live session buffer: endSession() zeroes it in place while
+    // this upload awaits, which would wrap DEKs under an all-zero key.
+    final masterKey = Uint8List.fromList(sessionKey);
     final tUpload = DateTime.now();
     try {
       final result = await _uploader.upload(
@@ -410,7 +527,7 @@ class BackupManager extends StateNotifier<BackupTask> {
         fileName: fileName,
         mimeType: asset.mimeType ?? 'image/jpeg',
         createdAt: asset.createDateTime,
-        masterKey: _credService.sessionMasterKey!,
+        masterKey: masterKey,
         isCancelled: () => _cancelled,
       );
 
@@ -450,6 +567,8 @@ class BackupManager extends StateNotifier<BackupTask> {
         success: false,
         error: '$fileName: $e',
       );
+    } finally {
+      masterKey.fillRange(0, masterKey.length, 0);
     }
   }
 }

@@ -369,6 +369,9 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     final newPw = await showSetupPasswordDialog(context);
     if (newPw == null || newPw.isEmpty) return;
 
+    // Changing the password briefly ends the in-memory session; stop any
+    // running backup first so it cannot wrap DEKs while keys are cleared.
+    await ref.read(backupManagerProvider.notifier).stopAndWait();
     try {
       // changePassphrase verifies the old password internally and keeps the
       // session active with the new KEK.
@@ -402,6 +405,7 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     try {
       // Purge plaintext caches and the upload manifest before destroying the
       // keys — otherwise the next vault skips photos recorded as uploaded.
+      await ref.read(backupManagerProvider.notifier).stopAndWait();
       await ref.read(thumbnailStoreProvider).clear();
       ref.read(cloudThumbnailLoaderProvider).clear();
       await ref.read(uploadTrackerProvider).clear();
@@ -412,8 +416,10 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     }
     try {
       await cred.resetAll();
+      ref.read(s3ServiceProvider).reset();
       if (!mounted) return;
       ref.read(settingsVisibleTickProvider.notifier).state++;
+      ref.read(sessionTickProvider.notifier).state++;
       await _refreshSecurityState();
       _showSnack('加密数据已重置', isError: false);
     } catch (e) {

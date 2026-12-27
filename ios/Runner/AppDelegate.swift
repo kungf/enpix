@@ -33,6 +33,26 @@ import UIKit
         result(FlutterMethodNotImplemented)
       }
     }
+
+    // Battery channel — see lib/services/power/battery_probe.dart.
+    let batteryChannel = FlutterMethodChannel(
+      name: "enpix/battery",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger())
+    batteryChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "isCharging":
+        let device = UIDevice.current
+        let wasEnabled = device.isBatteryMonitoringEnabled
+        device.isBatteryMonitoringEnabled = true
+        let state = device.batteryState
+        device.isBatteryMonitoringEnabled = wasEnabled
+        // Unknown (e.g. simulator / first read) fails open so the optional
+        // charge-only gate never blocks backups indefinitely.
+        result(state == .charging || state == .full || state == .unknown)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 
   /// Begins the background task. Inert while the app is foregrounded;
