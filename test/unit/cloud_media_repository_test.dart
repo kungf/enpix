@@ -179,6 +179,22 @@ void main() {
     );
   });
 
+  test('fetchOriginal rejects when locked without touching S3', () async {
+    final s3 = _FakeS3();
+    final repo = _repo(
+      crypto: CryptoService(),
+      master: null,
+      s3: s3,
+    );
+
+    await expectLater(
+      repo.fetchOriginal(_media()),
+      throwsA(isA<CloudMediaException>()),
+    );
+    expect(s3.headCalls, 0);
+    expect(s3.getCalls, 0);
+  });
+
   test('returns decrypted bytes even when caching fails', () async {
     final crypto = CryptoService();
     final master = crypto.generateMasterKey();

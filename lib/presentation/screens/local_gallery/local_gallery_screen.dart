@@ -1,48 +1,75 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:logging/logging.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:enpix/core/constants/app_constants.dart';
-import 'package:enpix/core/theme/context_ext.dart';
+import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/core/theme/app_spacing.dart';
-import 'package:enpix/services/providers.dart';
-import 'package:enpix/services/storage/s3_config_service.dart';
-import 'package:enpix/presentation/shared/widgets/enpix_loading_state.dart';
+import 'package:enpix/core/theme/context_ext.dart';
+import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_media_opener.dart';
+import 'package:enpix/presentation/screens/local_gallery/widgets/timeline_photo_tile.dart';
+import 'package:enpix/presentation/screens/local_gallery/widgets/unified_timeline_slivers.dart';
+import 'package:enpix/presentation/screens/settings/dialogs/unlock_and_reset_dialogs.dart';
+import 'package:enpix/presentation/shared/widgets/auto_backup_banner.dart';
+import 'package:enpix/presentation/shared/widgets/backup_progress_widgets.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_empty_state.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_error_state.dart';
+import 'package:enpix/presentation/shared/widgets/enpix_loading_state.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_progress.dart';
 import 'package:enpix/presentation/shared/widgets/photo_viewer.dart';
 import 'package:enpix/presentation/shared/widgets/selection_action_bar.dart';
-import 'package:enpix/presentation/shared/widgets/auto_backup_banner.dart';
-import 'package:enpix/presentation/shared/widgets/backup_progress_widgets.dart';
-import 'package:enpix/presentation/screens/settings/dialogs/unlock_and_reset_dialogs.dart';
-import 'package:enpix/core/errors/storage_exception.dart';
-import 'package:enpix/presentation/shared/utils/format_duration.dart';
+import 'package:enpix/services/cache/thumbnail_record.dart';
+import 'package:enpix/services/cloud/cloud_media.dart';
+import 'package:enpix/services/cloud/cloud_providers.dart';
+import 'package:enpix/services/providers.dart';
+import 'package:enpix/services/storage/s3_config_service.dart';
 import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
+import 'package:enpix/services/timeline/unified_timeline.dart';
 import 'package:enpix/services/upload/auto_backup_providers.dart';
 import 'package:enpix/services/upload/auto_backup_scheduler.dart';
 import 'package:enpix/services/upload/backup_task.dart';
 
-/// Local photo browser — device photos grouped by day.
+/// The slice of shared cloud-gallery state the unified timeline renders.
+typedef _CloudView = ({
+  List<CloudMediaDay> allDays,
+  bool isOffline,
+  bool isLoading,
+  String errorMessage,
+});
+
+/// Unified local + cloud photo timeline, grouped by day.
 ///
 /// Design decisions:
 /// - Type filter chips at top for photos/videos/all
 /// - Date headers with count indicator
-/// - 3-column grid with selection and upload status
-/// - Long-press selection with visual feedback
-/// - Immersive photo viewer with EXIF info
+/// - 3-column grid with selection and cloud-backup status badges
+/// - Long-press selection with visual feedback (local photos only)
+/// - Pull-to-refresh, resume, backup-completion and unlock refreshes
+/// - Immersive photo viewer with EXIF info; cloud-only items use cloud viewer
 /// - Skeleton loading states
 class LocalGalleryScreen extends ConsumerStatefulWidget {
   final VoidCallback? onNavigateToSettings;
 
-  const LocalGalleryScreen({super.key, this.onNavigateToSettings});
+  /// Whether the Photos tab is currently visible. Background tabs must not
+  /// drive shared cloud-controller reloads.
+  final bool isActive;
+
+  const LocalGalleryScreen({
+    super.key,
+    this.onNavigateToSettings,
+    this.isActive = true,
+  });
 
   @override
   ConsumerState<LocalGalleryScreen> createState() => _LocalGalleryScreenState();
 }
 
 class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static final _log = Logger('LocalGalleryScreen');
+
   // ── Permission & Data ──
   bool _hasPermission = false;
   bool _loadingPermission = true;
@@ -63,14 +90,30 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
   // ── Filter ──
   String _filter = 'all';
   final Set<String> _uploadedIds = {};
-
-  // ── Sectioned data ──
-  late List<_DaySection> _sections = [];
+  final Map<String, String> _linkedFileIdByAssetId = {};
+  bool _refreshingLocal = false;
+  bool _scanningLocalIds = false;
+  bool _scanLocalIdsAgain = false;
+  Future<void>? _loadMoreFuture;
+  Set<String>? _allLocalAssetIds;
+  int _localVersion = 0;
+  int _uploadedVersion = 0;
+  int _linksVersion = 0;
+  List<TimelineDaySection>? _cachedSections;
+  Object? _timelineCacheKey;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _requestPermission();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.isActive) return;
+      if (ref.read(credentialServiceProvider).isSessionActive) {
+        unawaited(_refreshCloud());
+        unawaited(_loadTimelineLinks());
+      }
+    });
     // Reset backup state when task completes — avoids side-effect in build().
     ref.listenManual(backupManagerProvider, (prev, next) {
       if (prev?.isDone != true && next.isDone) {
@@ -78,14 +121,52 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
         Future.delayed(const Duration(milliseconds: 2500), () {
           if (mounted) ref.read(backupManagerProvider.notifier).reset();
         });
+        if (widget.isActive) unawaited(_refreshTimelineAndCloud());
       }
+    });
+    ref.listenManual(sessionTickProvider, (prev, next) {
+      if (prev == next) return;
+      final sessionActive = ref.read(credentialServiceProvider).isSessionActive;
+      if (!sessionActive) {
+        clearCloudSessionIfLoaded(ref, message: kCloudSessionLockedMessage);
+        _clearVaultCaches();
+        return;
+      }
+      if (widget.isActive) unawaited(_refreshTimelineAndCloud());
+    });
+    ref.listenManual(timelineRefreshTickProvider, (prev, next) {
+      if (prev == next) return;
+      unawaited(_refreshTimelineState());
     });
   }
 
   @override
+  void didUpdateWidget(covariant LocalGalleryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) {
+      // Refresh after the build frame: mutating Riverpod state during
+      // didUpdateWidget is rejected while the widget tree is building.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !widget.isActive) return;
+        unawaited(_refreshAll());
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        widget.isActive &&
+        _hasPermission) {
+      unawaited(_refreshAll());
+    }
   }
 
   // ── Permission ──
@@ -96,6 +177,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
       if (AppConstants.isIntegrationTest) {
         _hasPermission = true;
         await _loadUploadedIds();
+        await _loadTimelineLinks();
         setState(() => _loadingPermission = false);
         return;
       }
@@ -104,7 +186,9 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
       _hasPermission = state.isAuth || state.hasAccess;
       if (_hasPermission) {
         await _loadAlbum();
+        unawaited(_scanAllLocalAssetIds());
         await _loadUploadedIds();
+        await _loadTimelineLinks();
       }
     } on Exception catch (e) {
       _error = true;
@@ -128,8 +212,20 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     }
   }
 
-  Future<void> _loadMore() async {
-    if (_loading || !_hasMore || _album == null) return;
+  Future<void> _loadMore() {
+    if (_refreshingLocal) return Future<void>.value();
+    final pending = _loadMoreFuture;
+    if (pending != null) return pending;
+    if (!_hasMore || _album == null) return Future<void>.value();
+    late Future<void> future;
+    future = _doLoadMore().whenComplete(() {
+      if (identical(_loadMoreFuture, future)) _loadMoreFuture = null;
+    });
+    _loadMoreFuture = future;
+    return future;
+  }
+
+  Future<void> _doLoadMore() async {
     setState(() => _loading = true);
     try {
       final assets = await _album!.getAssetListPaged(
@@ -139,7 +235,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
       if (assets.isEmpty || assets.length < _pageSize) _hasMore = false;
       _assets.addAll(assets);
       _page++;
-      _rebuildSections();
+      _localVersion++;
     } on Exception catch (e) {
       _error = true;
       _errorMsg = e.toString();
@@ -150,8 +246,186 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
   // ── Upload tracker ──
 
   Future<void> _loadUploadedIds() async {
-    final ids = await ref.read(uploadTrackerProvider).uploadedAssetIds;
-    if (mounted) setState(() => _uploadedIds.addAll(ids));
+    if (!ref.read(credentialServiceProvider).isSessionActive) return;
+    try {
+      final ids = await ref.read(uploadTrackerProvider).uploadedAssetIds;
+      if (mounted) {
+        setState(() {
+          _uploadedIds
+            ..clear()
+            ..addAll(ids);
+          _uploadedVersion++;
+        });
+      }
+    } on Exception catch (e) {
+      _log.warning('Loading uploaded asset ids failed: $e');
+    }
+  }
+
+  /// Rebuilds the assetId → fileId links used to merge local photos with
+  /// their cloud thumbnails. Link ids come from the thumbnail cache and the
+  /// upload tracker; cached links are backfilled into the tracker so the
+  /// mapping survives a cache clear or eviction.
+  Future<void> _loadTimelineLinks() async {
+    if (!ref.read(credentialServiceProvider).isSessionActive) return;
+    final store = ref.read(thumbnailStoreProvider);
+    final tracker = ref.read(uploadTrackerProvider);
+    var records = const <ThumbnailRecord>[];
+    try {
+      records = await store.records();
+    } on Exception catch (e) {
+      _log.warning('Reading thumbnail records for timeline failed: $e');
+    }
+    final recordLinks = buildTimelineLinks(
+      records: records,
+      trackedFileIdsByAssetId: const {},
+    );
+    if (recordLinks.isNotEmpty) {
+      try {
+        await tracker.attachFileIds(recordLinks);
+      } on Exception catch (e) {
+        _log.warning('Backfilling upload file ids failed: $e');
+      }
+    }
+    if (!mounted) return;
+    var tracked = const <String, String>{};
+    try {
+      tracked = await tracker.uploadedFileIdsByAssetId;
+    } on Exception catch (e) {
+      _log.warning('Reading tracked file ids for timeline failed: $e');
+    }
+    if (!mounted) return;
+    final links = buildTimelineLinks(
+      records: records,
+      trackedFileIdsByAssetId: tracked,
+    );
+    setState(() {
+      _linkedFileIdByAssetId
+        ..clear()
+        ..addAll(links);
+      _linksVersion++;
+    });
+  }
+
+  Future<void> _refreshTimelineState() async {
+    await Future.wait([_loadUploadedIds(), _loadTimelineLinks()]);
+  }
+
+  void _clearVaultCaches() {
+    if (!mounted) return;
+    setState(() {
+      _uploadedIds.clear();
+      _linkedFileIdByAssetId.clear();
+      _uploadedVersion++;
+      _linksVersion++;
+    });
+  }
+
+  /// Scans every page for local asset ids so cloud items whose local
+  /// original exists but is not paged in yet are not labelled cloud-only.
+  Future<void> _scanAllLocalAssetIds() async {
+    if (_album == null) return;
+    if (_scanningLocalIds) {
+      _scanLocalIdsAgain = true;
+      return;
+    }
+    _scanningLocalIds = true;
+    try {
+      do {
+        _scanLocalIdsAgain = false;
+        await _runLocalAssetIdScan();
+      } while (_scanLocalIdsAgain && mounted && _album != null);
+    } finally {
+      _scanningLocalIds = false;
+    }
+  }
+
+  Future<void> _runLocalAssetIdScan() async {
+    final album = _album;
+    if (album == null) return;
+    try {
+      final ids = <String>{};
+      const scanPageSize = 200;
+      var page = 0;
+      while (true) {
+        final batch =
+            await album.getAssetListPaged(page: page, size: scanPageSize);
+        if (batch.isEmpty) break;
+        ids.addAll(batch.map((asset) => asset.id));
+        if (batch.length < scanPageSize) break;
+        page++;
+      }
+      if (!mounted) return;
+      setState(() => _allLocalAssetIds = ids);
+    } on Exception catch (e) {
+      _log.warning('Scanning local asset ids failed: $e');
+    }
+  }
+
+  Future<void> _refreshCloud() {
+    if (!ref.read(credentialServiceProvider).isSessionActive) {
+      clearCloudSessionIfLoaded(ref, message: kCloudSessionLockedMessage);
+      return Future<void>.value();
+    }
+    return ref.read(cloudGalleryControllerProvider.notifier).refresh();
+  }
+
+  Future<void> _refreshTimelineAndCloud() async {
+    await Future.wait([
+      _loadUploadedIds(),
+      _loadTimelineLinks(),
+      _refreshCloud(),
+    ]);
+  }
+
+  Future<void> _refreshAll() async {
+    unawaited(_scanAllLocalAssetIds());
+    await Future.wait([
+      _refreshLocal(),
+      _loadUploadedIds(),
+      _loadTimelineLinks(),
+      _refreshCloud(),
+    ]);
+  }
+
+  /// Re-reads the local album pages we have already shown so newly taken
+  /// photos appear without losing the user's scroll depth.
+  Future<void> _refreshLocal() async {
+    final album = _album;
+    if (_refreshingLocal || album == null || !_hasPermission) return;
+    _refreshingLocal = true;
+    try {
+      // Let an in-flight page load finish before re-reading from page 0.
+      final pendingLoadMore = _loadMoreFuture;
+      if (pendingLoadMore != null) await pendingLoadMore;
+      if (!mounted) return;
+      final pagesToLoad = _page < 1 ? 1 : _page;
+      final fresh = <AssetEntity>[];
+      var fetchedPages = 0;
+      var complete = false;
+      for (var p = 0; p < pagesToLoad; p++) {
+        final batch = await album.getAssetListPaged(page: p, size: _pageSize);
+        fresh.addAll(batch);
+        fetchedPages++;
+        if (batch.length < _pageSize) {
+          complete = true;
+          break;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _assets
+          ..clear()
+          ..addAll(fresh);
+        _page = fetchedPages;
+        _hasMore = !complete;
+        _localVersion++;
+      });
+    } on Exception catch (e) {
+      _log.warning('Refreshing local photos failed: $e');
+    } finally {
+      _refreshingLocal = false;
+    }
   }
 
   // ── Setup check ──
@@ -295,8 +569,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     if (!await _ensureSession()) return;
     if (!mounted || !await _configureS3()) return;
     await manager.startFull();
-    final ids = await ref.read(uploadTrackerProvider).uploadedAssetIds;
-    if (mounted) setState(() => _uploadedIds.addAll(ids));
+    await Future.wait([_loadUploadedIds(), _loadTimelineLinks()]);
   }
 
   /// Upload only the assets the user selected in selection mode.
@@ -310,8 +583,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     if (!await _ensureSession()) return;
     if (!mounted || !await _configureS3()) return;
     await ref.read(backupManagerProvider.notifier).start(selectedAssets);
-    final ids = await ref.read(uploadTrackerProvider).uploadedAssetIds;
-    if (mounted) setState(() => _uploadedIds.addAll(ids));
+    await Future.wait([_loadUploadedIds(), _loadTimelineLinks()]);
   }
 
   void _showBackupProgress() {
@@ -423,40 +695,117 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
         return true;
       }).toList();
 
-  void _rebuildSections() {
-    final Map<String, List<AssetEntity>> groups = {};
-    for (final asset in _filteredAssets) {
-      final date = asset.createDateTime;
-      final key =
-          '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
-      groups.putIfAbsent(key, () => []);
-      groups[key]!.add(asset);
+  List<TimelineDaySection> _timelineSections(_CloudView cloudView) {
+    final cacheKey = (
+      localVersion: _localVersion,
+      uploadedVersion: _uploadedVersion,
+      linksVersion: _linksVersion,
+      filter: _filter,
+      cloudDays: cloudView.allDays,
+      localIdSet: _allLocalAssetIds,
+    );
+    final cached = _cachedSections;
+    if (cached != null && _timelineCacheKey == cacheKey) return cached;
+    final sections = _buildTimeline(cloudView, _filteredAssets);
+    _cachedSections = sections;
+    _timelineCacheKey = cacheKey;
+    return sections;
+  }
+
+  List<TimelineDaySection> _buildTimeline(
+    _CloudView cloudView,
+    List<AssetEntity> localAssets,
+  ) {
+    final cloudItems = _filter == 'videos'
+        ? const <CloudMedia>[]
+        : <CloudMedia>[
+            for (final day in cloudView.allDays) ...day.items,
+          ];
+    final knownLocalIds =
+        _allLocalAssetIds ?? <String>{for (final asset in _assets) asset.id};
+    return buildUnifiedTimeline(
+      localPhotos: [
+        for (final asset in localAssets)
+          TimelineLocalPhoto(
+            assetId: asset.id,
+            createdAt: asset.createDateTime,
+            isVideo: asset.type == AssetType.video,
+          ),
+      ],
+      localAssetIds: knownLocalIds,
+      uploadedAssetIds: _uploadedIds,
+      cloudMedia: cloudItems,
+      linkedFileIdByAssetId: _linkedFileIdByAssetId,
+    );
+  }
+
+  void _onTimelineTap(TimelineItem item, AssetEntity? asset) {
+    if (_selectionMode) {
+      if (asset != null) _toggleSelection(asset.id);
+      return;
     }
-    final sortedKeys = groups.keys.toList()..sort((a, b) => b.compareTo(a));
-    _sections = [];
-    for (final key in sortedKeys) {
-      final assets = groups[key]!;
-      _sections.add(
-        _DaySection(
-          dateKey: key,
-          label: _formatDateLabel(key),
-          assets: assets,
-        ),
-      );
+    if (asset != null) {
+      _openViewer(asset);
+      return;
+    }
+    final media = item.cloudMedia;
+    if (media != null) {
+      unawaited(openCloudMediaViewer(context: context, ref: ref, media: media));
     }
   }
 
-  String _formatDateLabel(String key) {
-    final parts = key.split('-');
-    final date =
-        DateTime(int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final yesterday = today.subtract(const Duration(days: 1));
-    final d = DateTime(date.year, date.month, date.day);
-    if (d == today) return '今天';
-    if (d == yesterday) return '昨天';
-    return '${date.year}年${date.month}月${date.day}日';
+  Widget _buildTimelineTile(
+    TimelineItem item, {
+    required Map<String, AssetEntity> assetById,
+    required bool isSelected,
+    required bool isSelectionMode,
+  }) {
+    final assetId = item.assetId;
+    final asset = assetId == null ? null : assetById[assetId];
+    final cloudMedia = item.cloudMedia;
+    Future<Uint8List?> loadThumbnail() {
+      if (asset != null) {
+        return ref.read(localThumbnailLoaderProvider).load(
+              asset.id,
+              () => asset.thumbnailDataWithSize(
+                const ThumbnailSize(256, 256),
+                format: ThumbnailFormat.jpeg,
+              ),
+            );
+      }
+      if (cloudMedia != null) {
+        return ref.read(cloudThumbnailLoaderProvider).load(
+          cloudMedia.fileId,
+          () async {
+            try {
+              return await ref
+                  .read(cloudMediaRepositoryProvider)
+                  .loadThumbnail(cloudMedia);
+            } on Exception catch (e) {
+              _log.warning(
+                'Cloud thumbnail load failed: '
+                '${cloudMedia.thumbnailKey} — $e',
+              );
+              return null;
+            }
+          },
+        );
+      }
+      return Future<Uint8List?>.value();
+    }
+
+    return TimelinePhotoTile(
+      item: item,
+      loadThumbnail: loadThumbnail,
+      isSelected: isSelected,
+      isSelectionMode: isSelectionMode,
+      selectable: asset != null,
+      duration: asset?.type == AssetType.video
+          ? Duration(seconds: asset?.duration ?? 0)
+          : null,
+      onTap: () => _onTimelineTap(item, asset),
+      onLongPress: asset == null ? null : () => _toggleSelection(asset.id),
+    );
   }
 
   void _toggleSelection(String id) {
@@ -494,6 +843,16 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
 
   @override
   Widget build(BuildContext context) {
+    final cloudView = ref.watch(
+      cloudGalleryControllerProvider.select(
+        (s) => (
+          allDays: s.allDays,
+          isOffline: s.isOffline,
+          isLoading: s.isLoading,
+          errorMessage: s.hasError ? s.errorMessage : '',
+        ),
+      ),
+    );
     return Scaffold(
       backgroundColor: context.colors.backgroundPrimary,
       appBar: AppBar(
@@ -508,7 +867,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
               ]
             : null,
       ),
-      body: _buildBody(),
+      body: _buildBody(cloudView),
       floatingActionButton: _buildFab(),
       bottomNavigationBar: _selectionMode && _selected.isNotEmpty
           ? SelectionActionBar(
@@ -520,7 +879,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     );
   }
 
-  Widget _buildBody() {
+  Widget _buildBody(_CloudView cloudView) {
     if (_loadingPermission) {
       return const EnpixLoadingState(message: '正在加载照片...');
     }
@@ -542,13 +901,14 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
         ),
       );
     }
-    if (_assets.isEmpty && !_loading) {
-      return const EnpixEmptyState(
-        icon: Icons.photo_library_outlined,
-        title: '还没有照片',
-        subtitle: '拍摄照片后会显示在这里',
-      );
-    }
+    final localAssets = _filteredAssets;
+    final sections = _timelineSections(cloudView);
+    final hasAnyItem = sections.any((section) => section.items.isNotEmpty);
+    final showEmpty =
+        !hasAnyItem && _assets.isEmpty && !_loading && !cloudView.isLoading;
+    final showLoading =
+        !hasAnyItem && _assets.isEmpty && !_loading && cloudView.isLoading;
+    final assetById = {for (final asset in localAssets) asset.id: asset};
 
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
@@ -558,53 +918,60 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
         }
         return false;
       },
-      child: CustomScrollView(
-        controller: _scrollCtrl,
-        slivers: [
-          const _AutoBackupBannerSliver(),
-          SliverToBoxAdapter(
-            child: _TypeFilter(
-              current: _filter,
-              onChanged: (v) {
-                setState(() => _filter = v);
-                _rebuildSections();
+      child: RefreshIndicator(
+        onRefresh: _refreshAll,
+        child: CustomScrollView(
+          controller: _scrollCtrl,
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            const _AutoBackupBannerSliver(),
+            SliverToBoxAdapter(
+              child: _TypeFilter(
+                current: _filter,
+                onChanged: (v) => setState(() => _filter = v),
+              ),
+            ),
+            UnifiedTimelineSlivers(
+              sections: sections,
+              isSelectionMode: _selectionMode,
+              selectedAssetIds: _selected,
+              isOffline: cloudView.isOffline,
+              errorMessage: cloudView.errorMessage,
+              onRetryCloud: () => unawaited(_refreshAll()),
+              tileBuilder: (context, item, isSelected, isSelectionMode) {
+                return _buildTimelineTile(
+                  item,
+                  assetById: assetById,
+                  isSelected: isSelected,
+                  isSelectionMode: isSelectionMode,
+                );
               },
             ),
-          ),
-          for (final section in _sections) ...[
-            SliverToBoxAdapter(child: _DayHeader(section: section)),
-            SliverGrid(
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
-                crossAxisSpacing: 2,
-                mainAxisSpacing: 2,
-              ),
-              delegate: SliverChildBuilderDelegate(
-                (context, index) {
-                  final asset = section.assets[index];
-                  return _AssetThumb(
-                    asset: asset,
-                    selected: _selected.contains(asset.id),
-                    isUploaded: _uploadedIds.contains(asset.id),
-                    onTap: () => _selectionMode
-                        ? _toggleSelection(asset.id)
-                        : _openViewer(asset),
-                    onLongPress: () => _toggleSelection(asset.id),
-                  );
-                },
-                childCount: section.assets.length,
-              ),
-            ),
-          ],
-          if (_loading)
-            const SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.all(AppSpacing.xl),
+            if (showLoading)
+              const SliverFillRemaining(
+                hasScrollBody: false,
                 child: Center(child: EnpixCircularProgress()),
               ),
-            ),
-          const SliverPadding(padding: EdgeInsets.only(bottom: 100)),
-        ],
+            if (showEmpty)
+              const SliverFillRemaining(
+                hasScrollBody: false,
+                child: EnpixEmptyState(
+                  icon: Icons.photo_library_outlined,
+                  title: '还没有照片',
+                  subtitle: '拍摄照片后会显示在这里',
+                ),
+              ),
+            if (_loading)
+              const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.all(AppSpacing.xl),
+                  child: Center(child: EnpixCircularProgress()),
+                ),
+              ),
+            if (!showEmpty && !showLoading)
+              const SliverPadding(padding: EdgeInsets.only(bottom: 100)),
+          ],
+        ),
       ),
     );
   }
@@ -641,17 +1008,6 @@ class _AutoBackupBannerSliver extends ConsumerWidget {
     );
     return SliverToBoxAdapter(child: AutoBackupBanner(state: state));
   }
-}
-
-class _DaySection {
-  final String dateKey;
-  final String label;
-  final List<AssetEntity> assets;
-  const _DaySection({
-    required this.dateKey,
-    required this.label,
-    required this.assets,
-  });
 }
 
 // ── Type filter chips ──
@@ -704,178 +1060,6 @@ class _TypeFilter extends StatelessWidget {
             ),
           );
         }).toList(),
-      ),
-    );
-  }
-}
-
-// ── Section header ──
-
-class _DayHeader extends StatelessWidget {
-  final _DaySection section;
-  const _DayHeader({required this.section});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        AppSpacing.lg,
-        AppSpacing.xl,
-        AppSpacing.lg,
-        AppSpacing.sm,
-      ),
-      child: Row(
-        children: [
-          Text(
-            section.label,
-            style: TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.w700,
-              color: context.colors.labelPrimary,
-              letterSpacing: -0.5,
-            ),
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AppSpacing.sm,
-              vertical: AppSpacing.xxs,
-            ),
-            decoration: BoxDecoration(
-              color: context.colors.fillSecondary,
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-            ),
-            child: Text(
-              '${section.assets.length}',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: context.colors.labelSecondary,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Thumbnail widget ──
-
-class _AssetThumb extends ConsumerStatefulWidget {
-  final AssetEntity asset;
-  final bool selected;
-  final bool isUploaded;
-  final VoidCallback? onTap, onLongPress;
-  const _AssetThumb({
-    required this.asset,
-    this.selected = false,
-    this.isUploaded = false,
-    this.onTap,
-    this.onLongPress,
-  });
-  @override
-  ConsumerState<_AssetThumb> createState() => _AssetThumbState();
-}
-
-class _AssetThumbState extends ConsumerState<_AssetThumb> {
-  Uint8List? _thumb;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadThumb();
-  }
-
-  Future<void> _loadThumb() async {
-    final data = await ref.read(localThumbnailLoaderProvider).load(
-          widget.asset.id,
-          () => widget.asset.thumbnailDataWithSize(
-            const ThumbnailSize(256, 256),
-            format: ThumbnailFormat.jpeg,
-          ),
-        );
-    if (mounted) setState(() => _thumb = data);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: widget.onTap,
-      onLongPress: widget.onLongPress,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(AppRadius.xxs),
-            child: _thumb != null
-                ? Image.memory(_thumb!, fit: BoxFit.cover)
-                : Container(color: context.colors.fillSecondary),
-          ),
-          if (widget.asset.type == AssetType.video)
-            Positioned(
-              bottom: 4,
-              left: 4,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(3),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(
-                      Icons.play_arrow_rounded,
-                      size: 14,
-                      color: Colors.white,
-                    ),
-                    Text(
-                      formatDuration(widget.asset.duration),
-                      style: const TextStyle(color: Colors.white, fontSize: 10),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          if (widget.isUploaded && !widget.selected)
-            Positioned(
-              top: 4,
-              right: 4,
-              child: Container(
-                width: 16,
-                height: 16,
-                decoration: BoxDecoration(
-                  color: context.colors.brandGreen,
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.cloud_done_rounded,
-                  size: 10,
-                  color: Colors.white,
-                ),
-              ),
-            ),
-          if (widget.selected)
-            Container(
-              decoration: BoxDecoration(
-                color: context.colors.brandBlue.withAlpha(60),
-                border: Border.all(color: context.colors.brandBlue, width: 2),
-                borderRadius: BorderRadius.circular(AppRadius.xxs),
-              ),
-              child: Align(
-                alignment: Alignment.topRight,
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: Icon(
-                    Icons.check_circle_rounded,
-                    color: context.colors.brandBlue,
-                    size: 22,
-                  ),
-                ),
-              ),
-            ),
-        ],
       ),
     );
   }

@@ -92,6 +92,10 @@ final backupManagerProvider =
 /// the non-reactive [CredentialService] session to Riverpod.
 final sessionTickProvider = StateProvider<int>((ref) => 0);
 
+/// Incremented after cloud-side deletions so the unified timeline reloads
+/// upload records and asset↔file links.
+final timelineRefreshTickProvider = StateProvider<int>((ref) => 0);
+
 /// Incremented whenever the Settings tab becomes visible. The tab is kept
 /// alive inside an IndexedStack, so sections holding derived state (like the
 /// thumbnail cache size) listen to this to refresh on entry.

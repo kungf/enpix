@@ -7,12 +7,12 @@ import 'package:enpix/core/theme/app_spacing.dart';
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/cloud_gallery_controller.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_day_section.dart';
-import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_image_viewer.dart';
+import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_media_opener.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_selection_bar.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_empty_state.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_error_state.dart';
-import 'package:enpix/presentation/shared/widgets/enpix_progress.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_skeleton.dart';
+import 'package:enpix/presentation/shared/widgets/offline_banner.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/cloud/cloud_providers.dart';
 import 'package:enpix/services/providers.dart';
@@ -24,21 +24,31 @@ import 'package:enpix/services/providers.dart';
 class CloudGalleryScreen extends ConsumerStatefulWidget {
   final VoidCallback? onNavigateToSettings;
 
-  const CloudGalleryScreen({super.key, this.onNavigateToSettings});
+  /// Whether the Cloud tab is currently visible. Background tabs must not
+  /// drive shared cloud-controller reloads.
+  final bool isActive;
+
+  const CloudGalleryScreen({
+    super.key,
+    this.onNavigateToSettings,
+    this.isActive = true,
+  });
 
   @override
   ConsumerState<CloudGalleryScreen> createState() => _CloudGalleryScreenState();
 }
 
-class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
+class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen>
+    with WidgetsBindingObserver {
   final ScrollController _scrollCtrl = ScrollController();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _scrollCtrl.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
+      if (mounted && widget.isActive) {
         unawaited(ref.read(cloudGalleryControllerProvider.notifier).load());
       }
     });
@@ -46,8 +56,32 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant CloudGalleryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive || !widget.isActive) return;
+    // Refresh after the build frame: mutating Riverpod state during
+    // didUpdateWidget is rejected while the widget tree is building.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.isActive) return;
+      if (ref.read(credentialServiceProvider).isSessionActive) {
+        unawaited(ref.read(cloudGalleryControllerProvider.notifier).refresh());
+      } else {
+        clearCloudSession(ref, message: kCloudSessionLockedMessage);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !widget.isActive) return;
+    if (!ref.read(credentialServiceProvider).isSessionActive) return;
+    unawaited(ref.read(cloudGalleryControllerProvider.notifier).refresh());
   }
 
   void _onScroll() {
@@ -66,10 +100,18 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
     // while locked would otherwise stay broken until a manual refresh.
     ref.listen<int>(sessionTickProvider, (previous, next) {
       if (previous == next) return;
-      if (ref.read(credentialServiceProvider).isSessionActive) {
-        unawaited(controller.onSessionUnlocked());
+      if (!ref.read(credentialServiceProvider).isSessionActive) {
+        clearCloudSessionIfLoaded(ref, message: kCloudSessionLockedMessage);
+        return;
+      }
+      if (widget.isActive) unawaited(controller.onSessionUnlocked());
+    });
+    ref.listen(backupManagerProvider, (previous, next) {
+      if (previous?.isDone != true && next.isDone && widget.isActive) {
+        unawaited(controller.refresh());
       }
     });
+    final isBusy = state.isWorking || state.isLoading;
 
     return Scaffold(
       backgroundColor: context.colors.backgroundPrimary,
@@ -78,8 +120,9 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
       bottomNavigationBar: state.isSelectionMode
           ? CloudSelectionBar(
               count: state.selectedCount,
-              isWorking: state.isWorking,
-              workingLabel: state.workingLabel,
+              isWorking: isBusy,
+              workingLabel:
+                  state.workingLabel ?? (state.isLoading ? '正在刷新…' : null),
               onDownload: _downloadSelected,
               onDelete: _confirmDelete,
               onCancel: controller.clearSelection,
@@ -135,7 +178,8 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
     CloudGalleryState state,
     CloudGalleryController controller,
   ) {
-    if (state.isLoading || state.status == CloudGalleryStatus.idle) {
+    if (state.status == CloudGalleryStatus.idle ||
+        (state.isLoading && state.days.isEmpty)) {
       return _buildSkeletonGrid();
     }
     if (state.hasError) {
@@ -183,7 +227,10 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
     if (!state.isOffline) return list;
     return Column(
       children: [
-        _OfflineBanner(onRetry: controller.load),
+        OfflineBanner(
+          message: '离线模式 · 显示本地缓存的缩略图',
+          onRetry: controller.load,
+        ),
         Expanded(child: list),
       ],
     );
@@ -215,52 +262,11 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
     );
   }
 
-  Future<void> _openViewer(CloudMedia media) async {
-    final messenger = ScaffoldMessenger.of(context);
-    final red = context.colors.brandRed;
-
-    if (!ref.read(credentialServiceProvider).hasMasterKey) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text('请先在设置中设置加密密码')),
-      );
-      return;
-    }
-
-    var dialogOpen = true;
-    unawaited(
-      showDialog<void>(
+  Future<void> _openViewer(CloudMedia media) => openCloudMediaViewer(
         context: context,
-        barrierDismissible: false,
-        builder: (_) => const PopScope(
-          canPop: false,
-          child: Center(child: EnpixCircularProgress()),
-        ),
-      ),
-    );
-
-    Future<void> closeDialog() async {
-      if (!dialogOpen) return;
-      dialogOpen = false;
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-    }
-
-    try {
-      final content =
-          await ref.read(cloudMediaRepositoryProvider).fetchOriginal(media);
-      await closeDialog();
-      if (!mounted) return;
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => CloudImageViewer(data: content.bytes),
-        ),
+        ref: ref,
+        media: media,
       );
-    } on Exception catch (e) {
-      await closeDialog();
-      messenger.showSnackBar(
-        SnackBar(content: Text('打开失败: $e'), backgroundColor: red),
-      );
-    }
-  }
 
   Future<void> _confirmDelete() async {
     final count = ref.read(cloudGalleryControllerProvider).selectedCount;
@@ -292,7 +298,12 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
       final report = await ref
           .read(cloudGalleryControllerProvider.notifier)
           .deleteSelected();
-      if (report == null) return;
+      if (report == null) {
+        messenger.showSnackBar(
+          const SnackBar(content: Text('正在刷新，请稍后再试')),
+        );
+        return;
+      }
       final text = report.hasFailures
           ? '已删除 ${report.deleted} 张，${report.failures.length} 张失败'
           : '已删除 ${report.deleted} 张';
@@ -311,7 +322,12 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
       final report = await ref
           .read(cloudGalleryControllerProvider.notifier)
           .downloadSelected();
-      if (report == null) return;
+      if (report == null) {
+        messenger.showSnackBar(
+          const SnackBar(content: Text('正在刷新，请稍后再试')),
+        );
+        return;
+      }
       final base = report.saved == 0 ? '没有照片保存成功' : '已保存 ${report.saved} 张到相册';
       final text =
           report.hasFailures ? '$base，${report.failures.length} 张失败' : base;
@@ -326,47 +342,5 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen> {
         SnackBar(content: Text('保存失败: $e'), backgroundColor: red),
       );
     }
-  }
-}
-
-/// Shown above the grid when the S3 listing failed and the gallery is
-/// rendering the local thumbnail cache.
-class _OfflineBanner extends StatelessWidget {
-  const _OfflineBanner({required this.onRetry});
-
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      color: context.colors.backgroundSecondary,
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppSpacing.lg,
-        vertical: AppSpacing.xs,
-      ),
-      child: Row(
-        children: [
-          Icon(
-            Icons.cloud_off_rounded,
-            size: 16,
-            color: context.colors.labelSecondary,
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: Text(
-              '离线模式 · 显示本地缓存的缩略图',
-              style: TextStyle(
-                fontSize: 13,
-                color: context.colors.labelSecondary,
-              ),
-            ),
-          ),
-          TextButton(
-            onPressed: onRetry,
-            child: const Text('重试'),
-          ),
-        ],
-      ),
-    );
   }
 }

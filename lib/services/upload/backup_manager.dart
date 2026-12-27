@@ -64,6 +64,29 @@ class BackupManager extends StateNotifier<BackupTask> {
         .toList();
   }
 
+  /// Returns assets that need an upload or a link-backfill hash check.
+  ///
+  /// Legacy upload records without a content file id are re-checked once so
+  /// `remoteExists` can backfill the link without re-uploading; videos are
+  /// skipped because they have no cloud thumbnail to dedupe against.
+  Future<List<AssetEntity>> _selectPending(
+    List<AssetEntity> assets, {
+    required bool force,
+  }) async {
+    if (force) return List<AssetEntity>.of(assets);
+    final missingLinkIds = await _tracker.uploadedAssetIdsWithoutFileId;
+    final pending = <AssetEntity>[];
+    for (final asset in assets) {
+      if (!await _tracker.isUploaded(asset.id)) {
+        pending.add(asset);
+      } else if (missingLinkIds.contains(asset.id) &&
+          asset.type == AssetType.image) {
+        pending.add(asset);
+      }
+    }
+    return pending;
+  }
+
   Future<void> _trackRun(Future<void> Function() body) async {
     if (state.isRunning) {
       _log.warning('Backup already running, ignoring');
@@ -162,16 +185,7 @@ class BackupManager extends StateNotifier<BackupTask> {
     // Scan all photos, collect those not in manifest.
     // This handles gaps from old time-based code or interrupted backups.
     final eligibleAssets = _filterByAge(allAssets);
-    final pending = <AssetEntity>[];
-    if (force) {
-      pending.addAll(eligibleAssets);
-    } else {
-      for (final asset in eligibleAssets) {
-        if (!await _tracker.isUploaded(asset.id)) {
-          pending.add(asset);
-        }
-      }
-    }
+    final pending = await _selectPending(eligibleAssets, force: force);
 
     // Reverse to upload oldest first.
     final toUpload = pending.reversed.toList();
@@ -206,18 +220,15 @@ class BackupManager extends StateNotifier<BackupTask> {
     final deviceId = await _deviceService.getDevicePathId();
     _s3.setDeviceId(deviceId);
 
-    // Pre-filter: remove already-uploaded or age-excluded assets.
+    // Pre-filter: remove age-excluded assets, then keep un-uploaded or
+    // legacy link-backfill candidates.
     final settings = _readSettings();
     final now = _now();
-    final pending = <AssetEntity>[];
-    for (final asset in assets) {
-      if (!settings.allowsCreationDate(asset.createDateTime, now: now)) {
-        continue;
-      }
-      if (!await _tracker.isUploaded(asset.id)) {
-        pending.add(asset);
-      }
-    }
+    final eligible = <AssetEntity>[
+      for (final asset in assets)
+        if (settings.allowsCreationDate(asset.createDateTime, now: now)) asset,
+    ];
+    final pending = await _selectPending(eligible, force: false);
 
     await _doBackup(pending, uploadErrorReport: true);
   }
@@ -273,10 +284,19 @@ class BackupManager extends StateNotifier<BackupTask> {
       for (final r in results) {
         if (r == null || _cancelled) break; // cancelled
         if (r.success) {
-          await _tracker.markUploaded(r.assetId, sizeBytes: r.size);
           if (r.remoteExists) {
+            await _tracker.markLinked(
+              r.assetId,
+              fileId: r.fileHash ?? '',
+              sizeBytes: r.size > 0 ? r.size : null,
+            );
             skipped++;
           } else {
+            await _tracker.markUploaded(
+              r.assetId,
+              sizeBytes: r.size > 0 ? r.size : null,
+              fileId: r.fileHash,
+            );
             completed++;
             totalBytes += r.size;
             // Persist thumbnail keyed by content hash — failure is non-fatal.

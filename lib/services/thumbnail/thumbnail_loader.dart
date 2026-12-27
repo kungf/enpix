@@ -25,9 +25,16 @@ class ThumbnailLoader<K> {
   final Map<K, Future<Uint8List?>> _inFlight = {};
   final List<_Job<K>> _queue = [];
   int _running = 0;
+  int _generation = 0;
 
-  /// Drops every in-memory entry. In-flight fetches are left alone.
-  void clear() => _cache.clear();
+  /// Drops every in-memory entry and invalidates fetches started earlier so
+  /// a result from a locked session cannot repopulate the cache. New callers
+  /// start fresh fetches instead of joining pre-clear in-flight work.
+  void clear() {
+    _cache.clear();
+    _inFlight.clear();
+    _generation++;
+  }
 
   /// Returns the cached thumbnail for [key] if present, otherwise invokes
   /// [fetcher] (subject to the concurrency limit) and caches a non-null
@@ -43,9 +50,10 @@ class ThumbnailLoader<K> {
     if (inFlight != null) return inFlight;
 
     final completer = Completer<Uint8List?>();
-    _inFlight[key] = completer.future;
-    _enqueue(_Job(key, fetcher, completer));
-    return completer.future;
+    final future = completer.future;
+    _inFlight[key] = future;
+    _enqueue(_Job(key, fetcher, completer, future, _generation));
+    return future;
   }
 
   void _enqueue(_Job<K> job) {
@@ -69,10 +77,12 @@ class ThumbnailLoader<K> {
       result = null;
     }
     _running--;
-    // The removed map value is an in-flight Future we intentionally do not
-    // await (it is completed via [job.completer]); discard it explicitly.
-    unawaited(_inFlight.remove(job.key));
-    if (result != null) {
+    // Only detach our own entry; a clear() may have replaced it with a newer
+    // in-flight fetch for the same key.
+    if (identical(_inFlight[job.key], job.future)) {
+      unawaited(_inFlight.remove(job.key));
+    }
+    if (result != null && job.generation == _generation) {
       _cache[job.key] = result;
       while (_cache.length > _maxCache) {
         _cache.remove(_cache.keys.first);
@@ -89,8 +99,10 @@ class _Job<K> {
   final K key;
   final Future<Uint8List?> Function() fetcher;
   final Completer<Uint8List?> completer;
+  final Future<Uint8List?> future;
+  final int generation;
 
-  _Job(this.key, this.fetcher, this.completer);
+  _Job(this.key, this.fetcher, this.completer, this.future, this.generation);
 }
 
 /// Throttled LRU cache for local asset thumbnails (key = asset id).

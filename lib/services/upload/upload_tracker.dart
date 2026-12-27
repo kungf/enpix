@@ -10,27 +10,37 @@ import 'package:logging/logging.dart';
 class _UploadRecord {
   final int timestamp;
   final int size;
-  const _UploadRecord(this.timestamp, this.size);
+  final String? fileId;
+  const _UploadRecord(this.timestamp, this.size, {this.fileId});
 
-  Map<String, dynamic> toJson() => {'t': timestamp, 's': size};
+  Map<String, dynamic> toJson() => {
+        't': timestamp,
+        's': size,
+        if (fileId != null) 'f': fileId,
+      };
 
   factory _UploadRecord.fromJson(Map<String, dynamic> json) => _UploadRecord(
         (json['t'] as num?)?.toInt() ?? 0,
         (json['s'] as num?)?.toInt() ?? 0,
+        fileId: _fileId(json['f']),
       );
+
+  static String? _fileId(Object? value) =>
+      value is String && value.isNotEmpty ? value : null;
 }
 
 /// Tracks uploaded files by asset ID with upload timestamp + byte size.
 ///
 /// Storage format (Keychain `upload_records`):
 /// ```
-/// { "assetId": {"t": 1700000000000, "s": 2048576}, ... }
+/// { "assetId": {"t": 1700000000000, "s": 2048576, "f": "contentHash"}, ... }
 /// ```
 /// Migrates from the prior List format `["assetId", ...]` and the original
 /// Map format `{assetId: timestamp}` on load.
 ///
-/// Capacity: prunes records older than 180 days and caps total records at
-/// [_maxRecords] (oldest dropped first) to bound Keychain size.
+/// Capacity: prunes plain records older than 180 days and caps total records
+/// at [_maxRecords] (oldest dropped first) to bound Keychain size. Records
+/// that carry a content file id stay for timeline dedupe until capped.
 class UploadTracker {
   final Logger _log = Logger('UploadTracker');
   final FlutterSecureStorage _storage;
@@ -98,12 +108,15 @@ class UploadTracker {
     return const _UploadRecord(0, 0);
   }
 
-  /// Drop records older than [_pruneAge] (excluding timestamp=0 unknowns) and
-  /// cap total at [_maxRecords] by dropping the oldest remaining.
+  /// Drop plain records older than [_pruneAge] (excluding timestamp=0
+  /// unknowns and records linked to a content file id) and cap total at
+  /// [_maxRecords] by dropping the oldest remaining.
   void _prune() {
     final now = DateTime.now().millisecondsSinceEpoch;
     final cutoff = now - _pruneAge.inMilliseconds;
-    _records.removeWhere((_, r) => r.timestamp > 0 && r.timestamp < cutoff);
+    _records.removeWhere(
+      (_, r) => r.fileId == null && r.timestamp > 0 && r.timestamp < cutoff,
+    );
     if (_records.length > _maxRecords) {
       final sorted = _records.entries.toList()
         ..sort((a, b) => a.value.timestamp.compareTo(b.value.timestamp));
@@ -131,14 +144,37 @@ class UploadTracker {
     return _records.containsKey(assetId);
   }
 
-  /// Mark asset as uploaded with optional byte size. Does NOT persist
-  /// immediately - call [save] after a batch.
-  Future<void> markUploaded(String assetId, {int? sizeBytes}) async {
+  /// Mark asset as uploaded with optional byte size and content file id.
+  /// Does NOT persist immediately - call [save] after a batch.
+  Future<void> markUploaded(
+    String assetId, {
+    int? sizeBytes,
+    String? fileId,
+  }) async {
     await _ensureLoaded();
     final ts = DateTime.now().millisecondsSinceEpoch;
     final existing = _records[assetId];
     final size = sizeBytes ?? existing?.size ?? 0;
-    _records[assetId] = _UploadRecord(ts, size);
+    final nextFileId =
+        fileId != null && fileId.isNotEmpty ? fileId : existing?.fileId;
+    _records[assetId] = _UploadRecord(ts, size, fileId: nextFileId);
+    _dirty = true;
+  }
+
+  /// Attaches a content file id to an existing upload record without changing
+  /// its original timestamp (or creates a record when missing). Used when an
+  /// upload is skipped because the object already exists remotely.
+  Future<void> markLinked(
+    String assetId, {
+    required String fileId,
+    int? sizeBytes,
+  }) async {
+    await _ensureLoaded();
+    final existing = _records[assetId];
+    final ts = existing?.timestamp ?? DateTime.now().millisecondsSinceEpoch;
+    final size = sizeBytes ?? existing?.size ?? 0;
+    final nextFileId = fileId.isNotEmpty ? fileId : existing?.fileId;
+    _records[assetId] = _UploadRecord(ts, size, fileId: nextFileId);
     _dirty = true;
   }
 
@@ -150,6 +186,70 @@ class UploadTracker {
   Future<Set<String>> get uploadedAssetIds async {
     await _ensureLoaded();
     return _records.keys.toSet();
+  }
+
+  /// Uploaded content file ids keyed by asset ID, for matching local photos
+  /// with cloud thumbnails. Legacy records without a hash are omitted.
+  Future<Map<String, String>> get uploadedFileIdsByAssetId async {
+    await _ensureLoaded();
+    final result = <String, String>{};
+    for (final entry in _records.entries) {
+      final fileId = entry.value.fileId;
+      if (fileId != null) result[entry.key] = fileId;
+    }
+    return result;
+  }
+
+  /// Uploaded asset ids that still lack a content file id (legacy records).
+  Future<Set<String>> get uploadedAssetIdsWithoutFileId async {
+    await _ensureLoaded();
+    return {
+      for (final entry in _records.entries)
+        if (entry.value.fileId == null) entry.key,
+    };
+  }
+
+  /// Backfills content file ids on existing records that lack one, without
+  /// changing their upload timestamps or sizes. Existing file ids are never
+  /// overwritten because thumbnail records can be stale. Returns true when
+  /// anything changed.
+  Future<bool> attachFileIds(Map<String, String> fileIdsByAssetId) async {
+    await _ensureLoaded();
+    var changed = false;
+    for (final entry in fileIdsByAssetId.entries) {
+      final fileId = entry.value;
+      if (fileId.isEmpty) continue;
+      final existing = _records[entry.key];
+      if (existing == null || existing.fileId != null) continue;
+      _records[entry.key] = _UploadRecord(
+        existing.timestamp,
+        existing.size,
+        fileId: fileId,
+      );
+      _dirty = true;
+      changed = true;
+    }
+    if (changed) await save();
+    return changed;
+  }
+
+  /// Removes records whose content file id was deleted from the cloud, so
+  /// the local photo returns to 仅本地 and is picked up by the next backup.
+  Future<int> removeByFileIds(Iterable<String> fileIds) async {
+    await _ensureLoaded();
+    final targets = fileIds.where((id) => id.isNotEmpty).toSet();
+    if (targets.isEmpty) return 0;
+    final assetIds = <String>[
+      for (final entry in _records.entries)
+        if (targets.contains(entry.value.fileId)) entry.key,
+    ];
+    if (assetIds.isEmpty) return 0;
+    for (final assetId in assetIds) {
+      _records.remove(assetId);
+    }
+    _dirty = true;
+    await save();
+    return assetIds.length;
   }
 
   /// Total bytes across all tracked uploads (0 for migrated records without size).

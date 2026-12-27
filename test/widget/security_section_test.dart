@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -11,8 +12,11 @@ import 'package:enpix/presentation/screens/settings/widgets/security_section.dar
 import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/cache/thumbnail_store.dart';
+import 'package:enpix/services/cloud/cloud_providers.dart';
 import 'package:enpix/services/crypto/credential_service.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/device_service.dart';
+import 'package:enpix/services/storage/s3_service.dart';
 import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
 import 'package:enpix/services/upload/upload_tracker.dart';
 
@@ -60,7 +64,42 @@ class _FakeCrypto extends CryptoService {
       Uint8List.fromList(wrapped.sublist(0, 32));
 
   @override
+  Future<Uint8List> deriveKekWithParams(
+    String passphrase,
+    Uint8List salt, {
+    required int memory,
+    required int iterations,
+  }) async =>
+      Uint8List.fromList(List.filled(32, 3));
+
+  @override
+  Future<String> computeFingerprint(List<int> kek) async => 'fp';
+
+  @override
   void secureFree(Uint8List b) {}
+}
+
+class _FakeS3 extends S3Service {
+  Uint8List? payload;
+
+  @override
+  Future<Uint8List> getObject(String key) async => payload ?? Uint8List(0);
+}
+
+class _FakeDeviceService extends DeviceService {
+  @override
+  Future<String> getDevicePathId() async => 'test-device';
+}
+
+Uint8List _keystorePayload() {
+  final json = jsonEncode({
+    'v': 1,
+    'salt': CryptoService.b64Encode(Uint8List(16)),
+    'wrapped_master_key': CryptoService.b64Encode(Uint8List(72)),
+    'argon2_memory': 32,
+    'argon2_ops': 1,
+  });
+  return Uint8List.fromList(utf8.encode(json));
 }
 
 /// Backs the mock with a real map so reads return what was written,
@@ -71,6 +110,7 @@ void main() {
   late CredentialService cred;
   late ProviderContainer container;
   late _FakeThumbnailStore thumbnails;
+  late _FakeS3 s3;
 
   /// Bypasses the real (slow) Argon2id crypto: activates a session holding
   /// this Master Key directly.
@@ -101,6 +141,7 @@ void main() {
     );
     cred = CredentialService(_FakeCrypto(), storage);
     thumbnails = _FakeThumbnailStore();
+    s3 = _FakeS3();
 
     container = ProviderContainer(
       overrides: [
@@ -110,6 +151,8 @@ void main() {
             .overrideWithValue(ThumbnailLoader<String>()),
         uploadTrackerProvider
             .overrideWithValue(UploadTracker(storage: storage)),
+        s3ServiceProvider.overrideWithValue(s3),
+        deviceServiceProvider.overrideWithValue(_FakeDeviceService()),
       ],
     );
   });
@@ -345,6 +388,41 @@ void main() {
         expect(find.text('请先配置 S3 Endpoint 和 Bucket'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'restoring clears previous vault caches and upload records',
+      (tester) async {
+        backing['s3_endpoint'] = 'http://localhost:9000';
+        backing['s3_bucket'] = 'bucket';
+        backing['access_key_v2'] = 'AK';
+        backing['secret_key_v2'] = 'SK';
+        s3.payload = _keystorePayload();
+        final tracker = container.read(uploadTrackerProvider);
+        await tracker.markUploaded('asset', sizeBytes: 1, fileId: 'h1');
+        final loader = container.read(cloudThumbnailLoaderProvider);
+        var fetches = 0;
+        await loader.load('k', () async {
+          fetches++;
+          return Uint8List.fromList([1]);
+        });
+
+        await pumpSecuritySection(tester);
+        await tester.tap(find.text('从云端恢复'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'pw');
+        await tester.tap(find.widgetWithText(FilledButton, '确定'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('已从云端恢复'), findsOneWidget);
+        expect(thumbnails.cleared, isTrue);
+        expect(await tracker.uploadedCount, 0);
+        await loader.load('k', () async {
+          fetches++;
+          return Uint8List.fromList([2]);
+        });
+        expect(fetches, 2);
+      },
+    );
   });
 
   group('reset encryption data', () {
@@ -357,6 +435,13 @@ void main() {
         backing['s3_endpoint'] = 'http://localhost:9000';
         cred.restoreWithMasterKey(dummyKey);
         cred.endSession();
+
+        final loader = container.read(cloudThumbnailLoaderProvider);
+        var fetches = 0;
+        await loader.load('k', () async {
+          fetches++;
+          return Uint8List.fromList([1]);
+        });
 
         await pumpSecuritySection(tester);
         await tester.tap(find.widgetWithText(TextButton, '重置'));
@@ -371,6 +456,14 @@ void main() {
         expect(backing.containsKey('secret_key_v2'), isFalse);
         expect(thumbnails.cleared, isTrue);
         expect(container.read(settingsVisibleTickProvider), 1);
+        final cloudState = container.read(cloudGalleryControllerProvider);
+        expect(cloudState.hasError, isTrue);
+        expect(cloudState.errorMessage, '加密数据已重置');
+        await loader.load('k', () async {
+          fetches++;
+          return Uint8List.fromList([2]);
+        });
+        expect(fetches, 2);
       },
     );
   });

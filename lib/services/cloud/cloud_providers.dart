@@ -5,6 +5,7 @@ import 'package:enpix/services/cloud/cloud_media_repository.dart';
 import 'package:enpix/services/cloud/photo_saver.dart';
 import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/storage/s3_config_service.dart';
+import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
 
 /// Cloud object access (list, decrypt, verify, delete).
 final cloudMediaRepositoryProvider = Provider<CloudMediaRepository>((ref) {
@@ -28,5 +29,33 @@ final cloudGalleryControllerProvider =
     repository: ref.watch(cloudMediaRepositoryProvider),
     photoSaver: ref.watch(photoSaverProvider),
     ensureConfigured: config.ensureConfigured,
+    onDeleted: (fileIds) async {
+      await ref.read(uploadTrackerProvider).removeByFileIds(fileIds);
+      ref.read(timelineRefreshTickProvider.notifier).state++;
+    },
   );
 });
+
+/// Shown in cloud surfaces while the KEK session is locked.
+const String kCloudSessionLockedMessage = '会话已锁定，请先解锁';
+
+/// Clears decrypted cloud thumbnails from memory and drops cloud gallery
+/// state whenever the session locks or the vault contents are replaced.
+void clearCloudSession(WidgetRef ref, {String message = ''}) {
+  ref.read(cloudThumbnailLoaderProvider).clear();
+  ref
+      .read(cloudGalleryControllerProvider.notifier)
+      .clearSessionData(message: message);
+}
+
+/// Clears the cloud session only when the gallery still holds state, so a
+/// later listener cannot overwrite a reset/restore message.
+void clearCloudSessionIfLoaded(WidgetRef ref, {String message = ''}) {
+  final current = ref.read(cloudGalleryControllerProvider);
+  final hasState = current.allDays.isNotEmpty ||
+      current.selectedKeys.isNotEmpty ||
+      current.isWorking ||
+      current.isOffline;
+  if (!hasState) return;
+  clearCloudSession(ref, message: message);
+}

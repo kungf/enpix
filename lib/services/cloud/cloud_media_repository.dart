@@ -205,6 +205,9 @@ class CloudMediaRepository implements CloudMediaGateway {
   /// missing, or the BLAKE2b hash does not match the decrypted bytes.
   @override
   Future<CloudMediaContent> fetchOriginal(CloudMedia media) async {
+    if (_sessionMasterKey() == null) {
+      throw const CloudMediaException('会话已锁定，请先解锁');
+    }
     final meta = await _withRetry(() => _s3.headObject(media.originalKey));
     final dekB64 = meta[kMetadataDek];
     if (dekB64 == null) {
@@ -288,20 +291,35 @@ class CloudMediaRepository implements CloudMediaGateway {
   }
 
   Future<Uint8List> _decrypt(Uint8List encrypted, String wrappedDekB64) async {
-    final masterKey = _sessionMasterKey();
-    if (masterKey == null) {
+    final sessionKey = _sessionMasterKey();
+    if (sessionKey == null) {
       throw const CloudMediaException('会话已锁定，请先解锁');
     }
-    final dek = await _crypto.unwrapKey(
-      CryptoService.b64Decode(wrappedDekB64),
-      masterKey,
-    );
+    // Snapshot the live session key so ending the session mid-decrypt cannot
+    // mutate the buffer while async crypto is using it; zero our copy after.
+    final masterKey = Uint8List.fromList(sessionKey);
     try {
-      return await _crypto.decrypt(encrypted, dek);
-    } on Exception catch (e) {
-      throw CloudMediaException('解密失败', cause: e);
+      final Uint8List wrappedDek;
+      try {
+        wrappedDek = CryptoService.b64Decode(wrappedDekB64);
+      } on Exception catch (e) {
+        throw CloudMediaException('解密失败', cause: e);
+      }
+      final Uint8List dek;
+      try {
+        dek = await _crypto.unwrapKey(wrappedDek, masterKey);
+      } on Exception catch (e) {
+        throw CloudMediaException('解密失败', cause: e);
+      }
+      try {
+        return await _crypto.decrypt(encrypted, dek);
+      } on Exception catch (e) {
+        throw CloudMediaException('解密失败', cause: e);
+      } finally {
+        _crypto.secureFree(dek);
+      }
     } finally {
-      _crypto.secureFree(dek);
+      _crypto.secureFree(masterKey);
     }
   }
 

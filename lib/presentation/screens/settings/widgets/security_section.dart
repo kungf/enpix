@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logging/logging.dart';
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/core/errors/storage_exception.dart';
+import 'package:enpix/services/cloud/cloud_providers.dart';
 import 'package:enpix/services/crypto/keystore_sync.dart';
 import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/storage/s3_config_service.dart';
@@ -407,7 +408,7 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
       // keys — otherwise the next vault skips photos recorded as uploaded.
       await ref.read(backupManagerProvider.notifier).stopAndWait();
       await ref.read(thumbnailStoreProvider).clear();
-      ref.read(cloudThumbnailLoaderProvider).clear();
+      clearCloudSession(ref);
       await ref.read(uploadTrackerProvider).clear();
     } on Exception catch (e) {
       _log.warning('Local cache clear failed: $e');
@@ -418,6 +419,9 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
       await cred.resetAll();
       ref.read(s3ServiceProvider).reset();
       if (!mounted) return;
+      ref
+          .read(cloudGalleryControllerProvider.notifier)
+          .clearSessionData(message: '加密数据已重置');
       ref.read(settingsVisibleTickProvider.notifier).state++;
       ref.read(sessionTickProvider.notifier).state++;
       await _refreshSecurityState();
@@ -464,6 +468,10 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
   Future<void> _restoreFromCloud() async {
     final cred = ref.read(credentialServiceProvider);
     final s3 = ref.read(s3ServiceProvider);
+    final store = ref.read(thumbnailStoreProvider);
+    final tracker = ref.read(uploadTrackerProvider);
+    final loader = ref.read(cloudThumbnailLoaderProvider);
+    final cloudController = ref.read(cloudGalleryControllerProvider.notifier);
 
     final s3Result =
         await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
@@ -488,8 +496,23 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     try {
       final payload = await s3.getObject(keystorePath);
       await cred.restoreFromKeystore(pw, payload);
+      // Readable caches belong to the previous vault/session; drop them so
+      // the restored key never serves stale thumbnails or upload records.
+      try {
+        await store.clear();
+      } on Exception catch (e) {
+        _log.warning('Thumbnail cache clear after restore failed: $e');
+      }
+      loader.clear();
+      cloudController.clearSessionData();
+      try {
+        await tracker.clear();
+      } on Exception catch (e) {
+        _log.warning('Upload tracker clear after restore failed: $e');
+      }
       await cred.enableDeviceUnlockIfAvailable();
       if (!mounted) return;
+      ref.read(timelineRefreshTickProvider.notifier).state++;
       ref.read(sessionTickProvider.notifier).state++;
       _showSnack('已从云端恢复', isError: false);
     } on WrongPassphraseException {

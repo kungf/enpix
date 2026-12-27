@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -27,12 +28,18 @@ class _FakeGateway implements CloudMediaGateway {
   final List<CloudMedia> cachedItems;
   final Set<String> failingDeletes = <String>{};
   final Map<String, CloudMediaContent> contents = <String, CloudMediaContent>{};
+  Completer<void>? listGate;
+  Completer<void>? deleteGate;
   int listCalls = 0;
   int cachedListCalls = 0;
+  int deleteCalls = 0;
+  int fetchCalls = 0;
 
   @override
   Future<List<CloudMedia>> listThumbnails() async {
     listCalls++;
+    final gate = listGate;
+    if (gate != null) await gate.future;
     return items;
   }
 
@@ -47,6 +54,7 @@ class _FakeGateway implements CloudMediaGateway {
 
   @override
   Future<CloudMediaContent> fetchOriginal(CloudMedia media) async {
+    fetchCalls++;
     final content = contents[media.fileId];
     if (content == null) {
       throw const CloudMediaException('no content');
@@ -56,6 +64,9 @@ class _FakeGateway implements CloudMediaGateway {
 
   @override
   Future<CloudDeleteReport> deleteAll(Iterable<CloudMedia> media) async {
+    deleteCalls++;
+    final gate = deleteGate;
+    if (gate != null) await gate.future;
     var deleted = 0;
     final failures = <CloudDeleteFailure>[];
     for (final item in media) {
@@ -97,11 +108,13 @@ CloudGalleryController _controller(
   _FakeGateway gateway, {
   _FakePhotoSaver? saver,
   S3ConfigResult config = S3ConfigResult.configured,
+  CloudDeletedCallback? onDeleted,
 }) {
   return CloudGalleryController(
     repository: gateway,
     photoSaver: saver ?? _FakePhotoSaver(),
     ensureConfigured: () async => config,
+    onDeleted: onDeleted,
     now: () => DateTime(2026, 3, 10),
   );
 }
@@ -318,5 +331,196 @@ void main() {
     await controller.onSessionUnlocked();
 
     expect(gateway.listCalls, 2);
+  });
+
+  group('refresh', () {
+    test('preserves selection keys that still exist', () async {
+      final a = _media('a');
+      final b = _media('b');
+      final gateway = _FakeGateway([a, b]);
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      controller.toggleSelection(a.thumbnailKey);
+
+      await controller.refresh();
+
+      expect(controller.state.selectedKeys, {a.thumbnailKey});
+      expect(gateway.listCalls, 2);
+    });
+
+    test('drops selection keys that disappeared after refresh', () async {
+      final a = _media('a');
+      final b = _media('b');
+      final gateway = _FakeGateway([a, b]);
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      controller
+        ..toggleSelection(a.thumbnailKey)
+        ..toggleSelection(b.thumbnailKey);
+      gateway.items.removeWhere((item) => item.fileId == 'a');
+
+      await controller.refresh();
+
+      expect(controller.state.selectedKeys, {b.thumbnailKey});
+    });
+
+    test('skips while a delete operation is in progress', () async {
+      final a = _media('a');
+      final gateway = _FakeGateway([a])..deleteGate = Completer<void>();
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      controller.toggleSelection(a.thumbnailKey);
+
+      final deleting = controller.deleteSelected();
+      await pumpEventQueue();
+      expect(controller.state.isWorking, isTrue);
+
+      await controller.refresh();
+      expect(gateway.listCalls, 1);
+
+      gateway.deleteGate!.complete();
+      await deleting;
+      expect(controller.state.isWorking, isFalse);
+      expect(controller.state.selectedCount, 0);
+    });
+
+    test('queues a follow-up refresh when triggered while loading', () async {
+      final gateway = _FakeGateway([_media('a')])..listGate = Completer<void>();
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+
+      final first = controller.load();
+      await pumpEventQueue();
+      expect(controller.state.isLoading, isTrue);
+      final queued = controller.refresh();
+
+      gateway.listGate!.complete();
+      gateway.listGate = null;
+      await Future.wait([first, queued]);
+      await pumpEventQueue();
+
+      expect(gateway.listCalls, 2);
+      expect(controller.state.status, CloudGalleryStatus.ready);
+    });
+
+    test('keeps selection toggles made while a refresh is loading', () async {
+      final a = _media('a');
+      final b = _media('b');
+      final gateway = _FakeGateway([a, b]);
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      controller.toggleSelection(a.thumbnailKey);
+      gateway.listGate = Completer<void>();
+
+      final refreshing = controller.refresh();
+      await pumpEventQueue();
+      expect(controller.state.isLoading, isTrue);
+      controller
+        ..toggleSelection(a.thumbnailKey)
+        ..toggleSelection(b.thumbnailKey);
+
+      gateway.listGate!.complete();
+      gateway.listGate = null;
+      await refreshing;
+
+      expect(controller.state.selectedKeys, {b.thumbnailKey});
+    });
+
+    test('rejects delete and download while a refresh is loading', () async {
+      final a = _media('a');
+      final gateway = _FakeGateway([a])
+        ..contents['a'] = CloudMediaContent(
+          bytes: Uint8List(2),
+          fileName: 'a.jpg',
+          hashVerified: true,
+        );
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      controller.toggleSelection(a.thumbnailKey);
+      gateway.listGate = Completer<void>();
+
+      final refreshing = controller.refresh();
+      await pumpEventQueue();
+      expect(controller.state.isLoading, isTrue);
+
+      expect(await controller.deleteSelected(), isNull);
+      expect(await controller.downloadSelected(), isNull);
+      expect(gateway.deleteCalls, 0);
+      expect(gateway.fetchCalls, 0);
+
+      gateway.listGate!.complete();
+      gateway.listGate = null;
+      await refreshing;
+    });
+  });
+
+  group('clearSessionData', () {
+    test('drops state and ignores an in-flight load', () async {
+      final gateway = _FakeGateway([_media('a')])..listGate = Completer<void>();
+      final controller = _controller(gateway);
+      addTearDown(controller.dispose);
+
+      final loading = controller.load();
+      await pumpEventQueue();
+      expect(controller.state.isLoading, isTrue);
+
+      controller.clearSessionData(message: '会话已锁定，请先解锁');
+
+      expect(controller.state.hasError, isTrue);
+      expect(controller.state.errorMessage, '会话已锁定，请先解锁');
+      expect(controller.state.allDays, isEmpty);
+      expect(controller.state.selectedKeys, isEmpty);
+
+      gateway.listGate!.complete();
+      await loading;
+      await pumpEventQueue();
+      expect(controller.state.allDays, isEmpty);
+      expect(controller.state.errorMessage, '会话已锁定，请先解锁');
+
+      gateway.listGate = null;
+      await controller.load();
+      expect(controller.state.status, CloudGalleryStatus.ready);
+      expect(controller.state.days, hasLength(1));
+    });
+
+    test('resets to idle when no message is given', () async {
+      final controller = _controller(_FakeGateway([_media('a')]));
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(controller.state.status, CloudGalleryStatus.ready);
+
+      controller.clearSessionData();
+
+      expect(controller.state.status, CloudGalleryStatus.idle);
+      expect(controller.state.allDays, isEmpty);
+      expect(controller.state.errorMessage, isEmpty);
+    });
+  });
+
+  test('deleteSelected reports deleted file ids to onDeleted', () async {
+    final a = _media('a');
+    final b = _media('b');
+    final gateway = _FakeGateway([a, b])..failingDeletes.add('b');
+    final deleted = <Set<String>>[];
+    final controller = _controller(
+      gateway,
+      onDeleted: (fileIds) async => deleted.add(fileIds),
+    );
+    addTearDown(controller.dispose);
+    await controller.load();
+    controller
+      ..toggleSelection(a.thumbnailKey)
+      ..toggleSelection(b.thumbnailKey);
+
+    await controller.deleteSelected();
+
+    expect(deleted, [
+      {'a'},
+    ]);
   });
 }

@@ -2,7 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logging/logging.dart';
 
-import 'package:enpix/presentation/shared/utils/date_label.dart';
+import 'package:enpix/core/utils/date_label.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/cloud/cloud_media_repository.dart';
 import 'package:enpix/services/cloud/photo_saver.dart';
@@ -90,6 +90,9 @@ class CloudGalleryState {
 /// Ensures S3 is configured before a listing attempt.
 typedef CloudConfigCheck = Future<S3ConfigResult> Function();
 
+/// Called with content file ids permanently deleted from the cloud.
+typedef CloudDeletedCallback = Future<void> Function(Set<String> fileIds);
+
 /// Owns cloud gallery loading, selection, delete, and save-to-album flows.
 ///
 /// Kept out of the widget so the behaviour is testable with a fake
@@ -99,10 +102,12 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
     required CloudMediaGateway repository,
     required PhotoSaver photoSaver,
     required CloudConfigCheck ensureConfigured,
+    CloudDeletedCallback? onDeleted,
     DateTime Function() now = DateTime.now,
   })  : _repository = repository,
         _photoSaver = photoSaver,
         _ensureConfigured = ensureConfigured,
+        _onDeleted = onDeleted,
         _now = now,
         super(const CloudGalleryState());
 
@@ -111,27 +116,57 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
   final CloudMediaGateway _repository;
   final PhotoSaver _photoSaver;
   final CloudConfigCheck _ensureConfigured;
+  final CloudDeletedCallback? _onDeleted;
   final DateTime Function() _now;
 
   int _visibleDays = kCloudVisibleDaysStep;
   int _loadId = 0;
+  Future<void>? _inflight;
+  bool _pendingRefresh = false;
 
-  /// Lists the cloud, replacing any previous state. Safe to call while a
-  /// listing is already in flight — the second call is ignored.
+  /// Lists the cloud, replacing any previous state. A listing already in
+  /// flight is joined; [preserveSelection] refreshes queue one follow-up
+  /// listing so triggers that arrive mid-load are not dropped.
   ///
   /// Cached thumbnails from the local metadata index are shown first so the
   /// gallery works without waiting on S3; if the S3 listing fails, the
   /// cached view stays and [CloudGalleryState.isOffline] is set.
-  Future<void> load() async {
-    if (state.isLoading) return;
+  Future<void> load({bool preserveSelection = false}) {
+    if (state.isWorking) return Future<void>.value();
+    final inflight = _inflight;
+    if (inflight != null) {
+      if (preserveSelection) _pendingRefresh = true;
+      return inflight;
+    }
+    late Future<void> future;
+    future = _runLoads(preserveSelection).whenComplete(() {
+      if (identical(_inflight, future)) _inflight = null;
+    });
+    _inflight = future;
+    return future;
+  }
+
+  Future<void> _runLoads(bool preserveSelection) async {
+    await _loadOnce(preserveSelection);
+    while (_pendingRefresh) {
+      _pendingRefresh = false;
+      await _loadOnce(true);
+    }
+  }
+
+  /// Refreshes the cloud without clearing an active selection or resetting
+  /// the visible day slice. Skips while a working operation is in flight.
+  Future<void> refresh() => load(preserveSelection: true);
+
+  Future<void> _loadOnce(bool preserveSelection) async {
     final loadId = ++_loadId;
-    _visibleDays = kCloudVisibleDaysStep;
+    if (!preserveSelection) _visibleDays = kCloudVisibleDaysStep;
     state = state.copyWith(
       status: CloudGalleryStatus.loading,
-      allDays: const <CloudMediaDay>[],
-      days: const <CloudMediaDay>[],
+      allDays: preserveSelection ? state.allDays : const <CloudMediaDay>[],
+      days: preserveSelection ? state.days : const <CloudMediaDay>[],
       errorMessage: '',
-      selectedKeys: const <String>{},
+      selectedKeys: preserveSelection ? state.selectedKeys : const <String>{},
       isOffline: false,
     );
 
@@ -142,7 +177,10 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
       if (loadId != _loadId) return;
       state = state.copyWith(
         status: CloudGalleryStatus.error,
+        allDays: const <CloudMediaDay>[],
+        days: const <CloudMediaDay>[],
         errorMessage: e.toString(),
+        selectedKeys: const <String>{},
       );
       return;
     }
@@ -150,19 +188,28 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
     if (config != S3ConfigResult.configured) {
       state = state.copyWith(
         status: CloudGalleryStatus.error,
+        allDays: const <CloudMediaDay>[],
+        days: const <CloudMediaDay>[],
         errorMessage: _configMessage(config),
+        selectedKeys: const <String>{},
       );
       return;
     }
 
     final cached = await _cachedItems();
     if (loadId != _loadId) return;
-    if (cached.isNotEmpty) {
-      final days = _groupByDay(cached);
+    final cachedDays =
+        cached.isEmpty ? const <CloudMediaDay>[] : _groupByDay(cached);
+    if (cachedDays.isNotEmpty) {
       state = state.copyWith(
         status: CloudGalleryStatus.ready,
-        allDays: days,
-        days: _visibleSlice(days),
+        allDays: cachedDays,
+        days: _visibleSlice(cachedDays),
+        // During a preserved refresh keep selection intact until the full
+        // listing arrives; otherwise drop keys missing from the cached view.
+        selectedKeys: preserveSelection
+            ? state.selectedKeys
+            : _retainedSelection(state.selectedKeys, cachedDays),
       );
     }
 
@@ -174,23 +221,41 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
         status: CloudGalleryStatus.ready,
         allDays: days,
         days: _visibleSlice(days),
+        // Keep toggles the user made while the listing was in flight.
+        selectedKeys: _retainedSelection(state.selectedKeys, days),
         isOffline: false,
       );
     } on Exception catch (e) {
       if (loadId != _loadId) return;
-      if (cached.isNotEmpty) {
+      if (cachedDays.isNotEmpty) {
         _log.warning('Cloud listing failed; showing cached thumbnails: $e');
         state = state.copyWith(
           status: CloudGalleryStatus.ready,
+          selectedKeys: _retainedSelection(state.selectedKeys, cachedDays),
           isOffline: true,
         );
         return;
       }
       state = state.copyWith(
         status: CloudGalleryStatus.error,
+        allDays: const <CloudMediaDay>[],
+        days: const <CloudMediaDay>[],
         errorMessage: e.toString(),
+        selectedKeys: const <String>{},
       );
     }
+  }
+
+  Set<String> _retainedSelection(
+    Set<String> selection,
+    List<CloudMediaDay> days,
+  ) {
+    if (selection.isEmpty) return const <String>{};
+    final keys = <String>{
+      for (final day in days)
+        for (final item in day.items) item.thumbnailKey,
+    };
+    return Set<String>.unmodifiable(selection.where(keys.contains));
   }
 
   Future<List<CloudMedia>> _cachedItems() async {
@@ -203,7 +268,23 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
   }
 
   /// Re-lists once the session becomes usable again.
-  Future<void> onSessionUnlocked() => load();
+  Future<void> onSessionUnlocked() => refresh();
+
+  /// Drops cloud gallery state and invalidates in-flight loads when the
+  /// session locks or the vault is reset/restored. [message] is surfaced as
+  /// an error state; empty resets to idle.
+  void clearSessionData({String message = ''}) {
+    _loadId++;
+    _pendingRefresh = false;
+    _inflight = null;
+    _visibleDays = kCloudVisibleDaysStep;
+    state = message.isEmpty
+        ? const CloudGalleryState()
+        : CloudGalleryState(
+            status: CloudGalleryStatus.error,
+            errorMessage: message,
+          );
+  }
 
   /// Reveals another slice of days (client-side pagination).
   void showMore() {
@@ -235,7 +316,7 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
   /// Permanently deletes the selection. Returns null when nothing to do.
   Future<CloudDeleteReport?> deleteSelected() async {
     final selected = _selectedItems();
-    if (selected.isEmpty || state.isWorking) return null;
+    if (selected.isEmpty || state.isWorking || state.isLoading) return null;
 
     state = state.copyWith(
       isWorking: true,
@@ -250,6 +331,18 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
       for (final item in selected)
         if (!failedKeys.contains(item.thumbnailKey)) item.thumbnailKey,
     };
+    final deletedFileIds = <String>{
+      for (final item in selected)
+        if (!failedKeys.contains(item.thumbnailKey)) item.fileId,
+    };
+    final onDeleted = _onDeleted;
+    if (onDeleted != null && deletedFileIds.isNotEmpty) {
+      try {
+        await onDeleted(deletedFileIds);
+      } on Exception catch (e) {
+        _log.warning('Cloud delete reconciliation failed: $e');
+      }
+    }
     final remaining = _withoutItems(state.allDays, removedKeys);
 
     state = state.copyWith(
@@ -265,7 +358,7 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
   /// Downloads and saves the selection to the system photo library.
   Future<CloudDownloadReport?> downloadSelected() async {
     final selected = _selectedItems();
-    if (selected.isEmpty || state.isWorking) return null;
+    if (selected.isEmpty || state.isWorking || state.isLoading) return null;
 
     var saved = 0;
     final failures = <String>[];

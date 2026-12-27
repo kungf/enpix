@@ -11,6 +11,7 @@ import 'presentation/screens/overview/overview_screen.dart';
 import 'presentation/screens/onboarding/onboarding_screen.dart';
 import 'presentation/shared/widgets/enpix_progress.dart';
 import 'services/background/backup_keepalive.dart';
+import 'services/cloud/cloud_providers.dart';
 import 'services/crypto/keystore_sync.dart';
 import 'services/providers.dart';
 import 'services/session/session_lock.dart';
@@ -68,7 +69,7 @@ class _RootGateState extends ConsumerState<RootGate> {
     // mounts, so the background lock observer lives at the app root.
     _sessionLock = SessionLock(
       credentialService: ref.read(credentialServiceProvider),
-      onSessionLocked: () => ref.read(sessionTickProvider.notifier).state++,
+      onSessionLocked: _handleSessionLocked,
       onResumeAfterLock: _tryAutoUnlock,
       isBusy: () => ref.read(backupManagerProvider).isRunning,
     );
@@ -80,6 +81,11 @@ class _RootGateState extends ConsumerState<RootGate> {
   void dispose() {
     _sessionLock.detach(WidgetsBinding.instance);
     super.dispose();
+  }
+
+  void _handleSessionLocked() {
+    clearCloudSession(ref, message: kCloudSessionLockedMessage);
+    ref.read(sessionTickProvider.notifier).state++;
   }
 
   /// Re-run the unlock path after a background timeout lock.
@@ -270,6 +276,9 @@ class _MainScreenState extends ConsumerState<MainScreen> {
   /// desktop/web).
   int get _settingsTabIndex => _supportsPhotos ? 3 : 2;
 
+  /// Index of the Cloud tab (shifts when the Photos tab is hidden).
+  int get _cloudTabIndex => _supportsPhotos ? 1 : 0;
+
   void _openSettings() {
     ref.read(settingsVisibleTickProvider.notifier).state++;
     setState(() => _currentIndex = _settingsTabIndex);
@@ -278,8 +287,14 @@ class _MainScreenState extends ConsumerState<MainScreen> {
   List<Widget> get _screens {
     return <Widget>[
       if (_supportsPhotos)
-        LocalGalleryScreen(onNavigateToSettings: _openSettings),
-      CloudGalleryScreen(onNavigateToSettings: _openSettings),
+        LocalGalleryScreen(
+          onNavigateToSettings: _openSettings,
+          isActive: _currentIndex == 0,
+        ),
+      CloudGalleryScreen(
+        onNavigateToSettings: _openSettings,
+        isActive: _currentIndex == _cloudTabIndex,
+      ),
       OverviewScreen(onNavigateToSettings: _openSettings),
       const SettingsScreen(),
     ];
