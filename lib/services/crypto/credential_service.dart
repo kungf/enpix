@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:logging/logging.dart';
@@ -52,6 +53,7 @@ class CredentialService {
   static const _s3EndpointKey = 's3_endpoint';
   static const _s3BucketKey = 's3_bucket';
   static const _s3RegionKey = 's3_region';
+  static const _s3UsePathStyleKey = 's3_use_path_style';
 
   // Master Key chain keys (v2 — Master Key + password-wrapped keystore)
   static const _wrappedMasterKeyKey = 'wrapped_master_key_v1';
@@ -65,6 +67,8 @@ class CredentialService {
   /// verification.
   static const _pathPrefixKey = 's3_path_prefix_v1';
   static const _keystoreSyncPendingKey = 'keystore_sync_pending_v1';
+  static const _keystoreOverwriteBlockedKey = 'keystore_overwrite_blocked_v1';
+  static const _vaultIdKey = 'vault_id_v1';
 
   // Keystore payload validation bounds (defense against tampered S3 data).
   static const int _minArgon2MemoryKib = 8 * CryptoConstants.argon2Parallelism;
@@ -336,6 +340,7 @@ class CredentialService {
       throw StateError('主密钥已存在，请解锁后使用 resetPassphrase 设置加密密码');
     }
     _log.info('Setting up passphrase...');
+    await _ensureVaultId();
 
     // Generate salt
     final salt = _crypto.generateSalt();
@@ -409,6 +414,22 @@ class CredentialService {
   /// The S3 path prefix — always empty (prefix configuration removed).
   Future<String> getPathPrefix() async => '';
 
+  static String _generateVaultId() {
+    final random = Random.secure();
+    final bytes = Uint8List.fromList(
+      List<int>.generate(16, (_) => random.nextInt(256)),
+    );
+    return CryptoService.b64Encode(bytes);
+  }
+
+  Future<String> _ensureVaultId() async {
+    final existing = await _storage.read(key: _vaultIdKey);
+    if (existing != null && existing.trim().isNotEmpty) return existing.trim();
+    final id = _generateVaultId();
+    await _storage.write(key: _vaultIdKey, value: id);
+    return id;
+  }
+
   /// The data that should be uploaded to enpix/.sys/keystore so the user
   /// can recover with their password on a new device.
   Future<Uint8List> buildKeystorePayload() async {
@@ -417,10 +438,12 @@ class CredentialService {
     if (salt == null || wrappedMk == null) {
       throw StateError('Keystore data not available — set up passphrase first');
     }
+    final vaultId = await _ensureVaultId();
     final memory = await _storage.read(key: _argon2MemoryKey);
     final ops = await _storage.read(key: _argon2OpsKey);
     final json = jsonEncode({
       'v': 1,
+      'vault_id': vaultId,
       'salt': salt,
       'wrapped_master_key': wrappedMk,
       if (memory != null && int.tryParse(memory) != null)
@@ -433,8 +456,13 @@ class CredentialService {
 
   /// Validate and decode a keystore payload from S3. Throws [StorageException]
   /// for malformed, incomplete, or out-of-range payloads.
-  ({Uint8List salt, Uint8List wrappedMk, int? memory, int? ops})
-      _parseKeystorePayload(Uint8List payload) {
+  ({
+    Uint8List salt,
+    Uint8List wrappedMk,
+    int? memory,
+    int? ops,
+    String? vaultId
+  }) _parseKeystorePayload(Uint8List payload) {
     final Object? decoded;
     try {
       decoded = jsonDecode(utf8.decode(payload, allowMalformed: false));
@@ -491,7 +519,17 @@ class CredentialService {
       memory = memRaw;
       ops = opsRaw;
     }
-    return (salt: salt, wrappedMk: wrappedMk, memory: memory, ops: ops);
+    final vaultIdRaw = decoded['vault_id'];
+    final vaultId = vaultIdRaw is String && vaultIdRaw.trim().isNotEmpty
+        ? vaultIdRaw.trim()
+        : null;
+    return (
+      salt: salt,
+      wrappedMk: wrappedMk,
+      memory: memory,
+      ops: ops,
+      vaultId: vaultId
+    );
   }
 
   /// Restore the Master Key from a keystore payload (downloaded from
@@ -553,6 +591,10 @@ class CredentialService {
     await _storage.write(key: _kekFingerprintKey, value: fingerprint);
     await _storage.write(key: _hasPassphraseKey, value: 'true');
     await _storage.write(key: _wrappedMasterKeyKey, value: wrappedMkB64);
+    await _storage.write(
+      key: _vaultIdKey,
+      value: parsed.vaultId ?? _generateVaultId(),
+    );
     await _persistPassphraseForAutoUnlock(password);
     if (memory != null && ops != null) {
       await _storage.write(key: _argon2MemoryKey, value: memory.toString());
@@ -564,6 +606,7 @@ class CredentialService {
       await _storage.delete(key: _argon2OpsKey);
     }
 
+    await _storage.delete(key: _keystoreOverwriteBlockedKey);
     startSession(kek);
     _sessionMasterKey = masterKey;
 
@@ -822,6 +865,7 @@ class CredentialService {
     String newPassphrase,
   ) async {
     _log.info('Changing passphrase...');
+    await _ensureVaultId();
 
     // Read existing S3 credentials before ending the old session.
     final creds = await loadS3Credentials();
@@ -910,6 +954,7 @@ class CredentialService {
       throw StateError('设置加密密码前需要先解锁');
     }
     _log.info('Resetting passphrase on active session...');
+    await _ensureVaultId();
 
     // Derive new KEK with adaptive params.
     final salt = _crypto.generateSalt();
@@ -991,12 +1036,25 @@ class CredentialService {
   Future<void> saveS3Region(String region) async =>
       await _storage.write(key: _s3RegionKey, value: region);
 
+  Future<void> saveS3UsePathStyle(bool usePathStyle) async =>
+      await _storage.write(
+        key: _s3UsePathStyleKey,
+        value: usePathStyle ? 'true' : 'false',
+      );
+
   /// Load S3 connection details.
   Future<String?> getS3Endpoint() async => _storage.read(key: _s3EndpointKey);
 
   Future<String?> getS3Bucket() async => _storage.read(key: _s3BucketKey);
 
   Future<String?> getS3Region() async => _storage.read(key: _s3RegionKey);
+
+  /// Null when no explicit addressing style has been saved yet.
+  Future<bool?> getS3UsePathStyle() async {
+    final raw = await _storage.read(key: _s3UsePathStyleKey);
+    if (raw == null) return null;
+    return raw == 'true';
+  }
 
   /// Delete stored S3 credentials.
   Future<void> deleteS3Credentials() async {
@@ -1020,6 +1078,8 @@ class CredentialService {
     await _storage.delete(key: _argon2OpsKey);
     await _storage.delete(key: _pathPrefixKey);
     await _storage.delete(key: _keystoreSyncPendingKey);
+    await _storage.delete(key: _keystoreOverwriteBlockedKey);
+    await _storage.delete(key: _vaultIdKey);
     await _storage.delete(key: _deviceKekKey);
     await _storage.delete(key: _deviceWrappedMasterKeyKey);
     await _storage.delete(key: _deviceUnlockEnabledKey);
@@ -1038,5 +1098,25 @@ class CredentialService {
   /// Clear the pending marker once the keystore upload succeeded.
   Future<void> clearKeystoreSyncPending() async {
     await _storage.delete(key: _keystoreSyncPendingKey);
+  }
+
+  /// Whether both parts of a password-wrapped recovery keystore exist.
+  Future<bool> hasPasswordKeystore() async {
+    final salt = await _safeRead(_kekSaltKey);
+    final wrapped = await _safeRead(_wrappedMasterKeyKey);
+    return salt != null && wrapped != null;
+  }
+
+  /// True when the current storage target already had a remote keystore and
+  /// the user chose to switch without overwriting it.
+  Future<bool> isKeystoreOverwriteBlocked() async =>
+      await _safeRead(_keystoreOverwriteBlockedKey) == 'true';
+
+  Future<void> markKeystoreOverwriteBlocked() async {
+    await _storage.write(key: _keystoreOverwriteBlockedKey, value: 'true');
+  }
+
+  Future<void> clearKeystoreOverwriteBlocked() async {
+    await _storage.delete(key: _keystoreOverwriteBlockedKey);
   }
 }

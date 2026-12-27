@@ -39,6 +39,7 @@ void main() {
         .thenAnswer((_) async => 'https://s3.example.com');
     when(() => cred.getS3Bucket()).thenAnswer((_) async => 'bucket');
     when(() => cred.getS3Region()).thenAnswer((_) async => 'us-east-1');
+    when(() => cred.getS3UsePathStyle()).thenAnswer((_) async => false);
     when(() => cred.getPathPrefix()).thenAnswer((_) async => '');
     when(() => devices.getDevicePathId()).thenAnswer(
       (_) async => '3f0c2a4e-9b1d-4c7a-8e2f-1234567890ab',
@@ -57,13 +58,14 @@ void main() {
     final result = await S3ConfigService(cred, s3, devices).ensureConfigured();
 
     expect(result, S3ConfigResult.configured);
-    verify(
+    final configured = verify(
       () => s3.configure(
-        any(),
+        captureAny(),
         kekFingerprint: '',
         deviceId: '3f0c2a4e-9b1d-4c7a-8e2f-1234567890ab',
       ),
-    ).called(1);
+    ).captured.single as StorageConfig;
+    expect(configured.usePathStyle, isFalse);
     final legacy = verify(() => s3.setLegacyDeviceIds(captureAny())).captured;
     expect(legacy.single, ['wyang-iphone8']);
   });

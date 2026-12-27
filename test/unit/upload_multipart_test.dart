@@ -283,7 +283,7 @@ void main() {
         if (request.method == 'HEAD' &&
             request.uri.path.endsWith('.enc') &&
             !request.uri.path.endsWith('_thumb.enc')) {
-          final stored = objects[request.uri.path];
+          final stored = objects[Uri.decodeFull(request.uri.path)];
           if (stored != null) stored.bytes[0] ^= 0xFF;
         }
       };

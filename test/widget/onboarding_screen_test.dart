@@ -18,6 +18,7 @@ import 'package:enpix/services/device_service.dart';
 import 'package:enpix/services/media/photo_permission_service.dart';
 import 'package:enpix/services/onboarding/onboarding_service.dart';
 import 'package:enpix/services/providers.dart';
+import 'package:enpix/services/storage/s3_provider_presets.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 
 class _FakeSecureStorage extends Mock implements FlutterSecureStorage {}
@@ -71,14 +72,56 @@ class _FakeCrypto extends CryptoService {
   void secureFree(Uint8List b) {}
 }
 
+final _testCatalog = S3ProviderCatalog.fromJsonString(
+  '{"providers":['
+  '{"id":"minio","name":"MinIO（自托管）","endpoint_url":"http://localhost:9000",'
+  '"region":"us-east-1","use_path_style":true,"description":"d",'
+  '"setup_hint":"本地 MinIO 提示"},'
+  '{"id":"aws","name":"Amazon S3",'
+  '"endpoint_url":"https://s3.{region}.amazonaws.com",'
+  '"region":"us-east-1","use_path_style":false,"description":"d",'
+  '"setup_hint":"AWS 提示"},'
+  '{"id":"aliyun","name":"阿里云 OSS",'
+  '"endpoint_url":"https://s3.oss-{region}.aliyuncs.com",'
+  '"region":"cn-hangzhou","use_path_style":false,"description":"d",'
+  '"setup_hint":"需在阿里云开通 OSS S3 兼容模式"}'
+  ']}',
+);
+
 class _FakeS3 extends S3Service {
   StorageConfig? configured;
   final putKeys = <String>[];
+  final absentKeys = <String>[];
   bool failTest = false;
   bool failPut = false;
   bool remoteKeystoreExists = false;
   bool resetCalled = false;
   int testCalls = 0;
+  S3ConnectionReport? diagnoseReport;
+
+  @override
+  Future<S3ConnectionReport> diagnoseConnection() async {
+    testCalls++;
+    final override = diagnoseReport;
+    if (override != null) return override;
+    if (failTest) {
+      return S3ConnectionReport([
+        const S3ConnectionCheck(
+          id: 'head_bucket',
+          label: 'HEAD Bucket 连接',
+          state: S3CheckState.failed,
+          detail: '无法连接: 测试失败',
+        ),
+      ]);
+    }
+    return S3ConnectionReport([
+      const S3ConnectionCheck(
+        id: 'head_bucket',
+        label: 'HEAD Bucket 连接',
+        state: S3CheckState.passed,
+      ),
+    ]);
+  }
 
   @override
   void configure(
@@ -103,6 +146,9 @@ class _FakeS3 extends S3Service {
   Future<bool> objectExistsStrict(String key) async => remoteKeystoreExists;
 
   @override
+  Future<void> headBucket() async {}
+
+  @override
   Future<String> testConnection() async {
     testCalls++;
     if (failTest) throw const StorageException(message: '无法连接: 测试失败');
@@ -118,6 +164,17 @@ class _FakeS3 extends S3Service {
   }) async {
     if (failPut) throw const StorageException(message: '上传失败: 测试');
     putKeys.add(key);
+  }
+
+  @override
+  Future<bool> putObjectIfAbsent(
+    String key,
+    Uint8List data, {
+    String? contentType,
+  }) async {
+    if (failPut) throw const StorageException(message: '上传失败: 测试');
+    absentKeys.add(key);
+    return true;
   }
 
   Uint8List? keystorePayload;
@@ -216,6 +273,8 @@ void main() {
       overrides: [
         credentialServiceProvider.overrideWithValue(cred),
         s3ServiceProvider.overrideWithValue(s3),
+        s3ClientFactoryProvider.overrideWithValue(() => s3),
+        s3ProviderCatalogProvider.overrideWith((ref) async => _testCatalog),
         deviceServiceProvider.overrideWithValue(_FakeDeviceService()),
         photoPermissionServiceProvider.overrideWithValue(permission),
         onboardingServiceProvider.overrideWithValue(onboarding),
@@ -619,6 +678,20 @@ void main() {
     expect(sk.obscureText, isFalse);
   });
 
+  Future<void> selectProvider(WidgetTester tester, String name) async {
+    for (var i = 0; i < 100; i++) {
+      await tester.pump(const Duration(milliseconds: 10));
+      final dropdown = tester.widget<DropdownButton<String>>(
+        find.byKey(const Key('s3_provider_selector')),
+      );
+      if ((dropdown.items?.length ?? 0) > 1) break;
+    }
+    await tester.tap(find.byKey(const Key('s3_provider_selector')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(name).last);
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('back button label stays on one line', (tester) async {
     await pumpOnboarding(tester);
     await tester.tap(find.byKey(const Key('onboarding_start')));
@@ -630,6 +703,9 @@ void main() {
   });
 
   testWidgets('empty secret field stays empty when blurred', (tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     await pumpOnboarding(tester);
     await tester.tap(find.byKey(const Key('onboarding_start')));
     await tester.pumpAndSettle();
@@ -644,5 +720,336 @@ void main() {
     );
     expect(sk.controller?.text, isEmpty);
     expect(sk.obscureText, isTrue);
+  });
+
+  testWidgets('provider preset fills fields and saves virtual-hosted style',
+      (tester) async {
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+
+    await selectProvider(tester, 'MinIO（自托管）');
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('onboarding_endpoint')))
+          .controller
+          ?.text,
+      'http://localhost:9000',
+    );
+    expect(
+      tester
+          .widget<SwitchListTile>(find.byKey(const Key('s3_use_path_style')))
+          .value,
+      isTrue,
+    );
+
+    await selectProvider(tester, '阿里云 OSS');
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('onboarding_endpoint')))
+          .controller
+          ?.text,
+      'https://s3.oss-cn-hangzhou.aliyuncs.com',
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('onboarding_region')))
+          .controller
+          ?.text,
+      'cn-hangzhou',
+    );
+    expect(find.textContaining('开通 OSS S3 兼容模式'), findsOneWidget);
+    expect(
+      tester
+          .widget<SwitchListTile>(find.byKey(const Key('s3_use_path_style')))
+          .value,
+      isFalse,
+    );
+
+    await tester.enterText(
+      find.byKey(const Key('onboarding_region')),
+      'cn-shanghai',
+    );
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('onboarding_endpoint')))
+          .controller
+          ?.text,
+      'https://s3.oss-cn-shanghai.aliyuncs.com',
+    );
+
+    await tester.enterText(
+      find.byKey(const Key('onboarding_bucket')),
+      'photos',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_access_key')),
+      'AK_OSS',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_secret_key')),
+      'SK_OSS',
+    );
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('设置加密密码'), findsWidgets);
+    expect(s3.configured?.usePathStyle, isFalse);
+    expect(
+      s3.configured?.endpointUrl,
+      'https://s3.oss-cn-shanghai.aliyuncs.com',
+    );
+    expect(s3.configured?.region, 'cn-shanghai');
+    expect(await cred.getS3UsePathStyle(), isFalse);
+  });
+
+  testWidgets('rejects unresolved endpoint placeholders before connecting',
+      (tester) async {
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('onboarding_endpoint')),
+      'https://s3.oss-{region}.aliyuncs.com',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_bucket')),
+      'photos',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_access_key')),
+      'AK',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_secret_key')),
+      'SK',
+    );
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('占位符'), findsOneWidget);
+    expect(s3.testCalls, 0);
+    expect(await cred.getS3Endpoint(), isNull);
+  });
+
+  testWidgets('shows per-permission diagnostics when connection fails',
+      (tester) async {
+    s3.diagnoseReport = S3ConnectionReport([
+      const S3ConnectionCheck(
+        id: 'head_bucket',
+        label: 'HEAD Bucket 连接',
+        state: S3CheckState.passed,
+      ),
+      const S3ConnectionCheck(
+        id: 'list',
+        label: 'LIST 列出对象',
+        state: S3CheckState.failed,
+        detail: '权限不足（HTTP 403）',
+      ),
+      const S3ConnectionCheck(
+        id: 'put',
+        label: 'PUT 上传对象',
+        state: S3CheckState.skipped,
+        detail: '未执行：基础连接失败',
+      ),
+    ]);
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+    await fillStorageStep(tester);
+
+    expect(find.text('连接你的存储'), findsOneWidget);
+    expect(find.byKey(const Key('s3_diagnostics_list')), findsOneWidget);
+    expect(
+      find.textContaining('LIST 列出对象：权限不足（HTTP 403）'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('PUT 上传对象：未执行'), findsOneWidget);
+    expect(await cred.getS3Endpoint(), isNull);
+    expect(s3.configured?.usePathStyle, isTrue);
+  });
+
+  testWidgets('blocks storage step when target holds a foreign keystore', (
+    tester,
+  ) async {
+    await cred.setupPassphrase('password123');
+    s3.remoteKeystoreExists = true;
+    s3.keystorePayload = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode({
+          'v': 1,
+          'vault_id': 'vault-other',
+          'salt': CryptoService.b64Encode(Uint8List(16)),
+          'wrapped_master_key': CryptoService.b64Encode(Uint8List(72)),
+        }),
+      ),
+    );
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+    await fillStorageStep(tester);
+
+    expect(find.textContaining('其他加密空间的恢复密钥'), findsOneWidget);
+    expect(find.text('设置加密密码'), findsNothing);
+    expect(await cred.getS3Endpoint(), isNull);
+    expect(s3.resetCalled, isTrue);
+  });
+
+  testWidgets('allows same-vault bucket and keeps recovery key synced', (
+    tester,
+  ) async {
+    await cred.setupPassphrase('password123');
+    s3.remoteKeystoreExists = true;
+    s3.keystorePayload = await cred.buildKeystorePayload();
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+    await fillStorageStep(tester);
+
+    expect(find.text('设置加密密码'), findsWidgets);
+    expect(s3.putKeys, containsAll([keystorePath, warningPath]));
+    expect(backing.containsKey('keystore_overwrite_blocked_v1'), isFalse);
+  });
+
+  testWidgets('confirms target change, supports cancel, then migrates', (
+    tester,
+  ) async {
+    await cred.setupPassphrase('password123');
+    backing['s3_endpoint'] = 'https://old.example.com';
+    backing['s3_bucket'] = 'old-bucket';
+    backing['s3_region'] = 'us-east-1';
+    backing['s3_use_path_style'] = 'true';
+    backing['access_key_v2'] = 'OLD_AK';
+    backing['secret_key_v2'] = 'old-sk';
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('onboarding_endpoint')),
+      'https://new.example.com',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_bucket')),
+      'new-bucket',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_access_key')),
+      'NEW_AK',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_secret_key')),
+      'new-sk',
+    );
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('更换存储位置？'), findsOneWidget);
+
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接你的存储'), findsOneWidget);
+    expect(backing['s3_endpoint'], 'https://old.example.com');
+    expect(backing['s3_bucket'], 'old-bucket');
+    expect(s3.resetCalled, isTrue);
+
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('仍然切换'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('设置加密密码'), findsWidgets);
+    expect(backing['s3_endpoint'], 'https://new.example.com');
+    expect(backing['s3_bucket'], 'new-bucket');
+    expect(s3.absentKeys, [keystorePath]);
+    expect(s3.putKeys, contains(warningPath));
+  });
+
+  testWidgets('changing endpoint clears the prefilled stored secret', (
+    tester,
+  ) async {
+    backing['s3_endpoint'] = 'https://saved.example.com';
+    backing['s3_bucket'] = 'saved-bucket';
+    backing['s3_region'] = 'us-east-1';
+    backing['access_key_v2'] = 'SAVED_AK';
+    backing['secret_key_v2'] = 'saved-sk';
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+
+    await selectProvider(tester, '阿里云 OSS');
+
+    final sk = tester.widget<TextField>(
+      find.byKey(const Key('onboarding_secret_key')),
+    );
+    expect(sk.controller?.text, isEmpty);
+    expect(sk.obscureText, isTrue);
+
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('请填写 Endpoint、Bucket、Access Key 和 Secret Key'),
+      findsOneWidget,
+    );
+    expect(s3.testCalls, 0);
+    expect(await cred.getS3Endpoint(), 'https://saved.example.com');
+  });
+
+  testWidgets('cleared region saves the preset default region', (
+    tester,
+  ) async {
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+    await selectProvider(tester, '阿里云 OSS');
+    await tester.enterText(find.byKey(const Key('onboarding_region')), '');
+    await tester.enterText(
+      find.byKey(const Key('onboarding_bucket')),
+      'photos',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_access_key')),
+      'AK',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_secret_key')),
+      'SK',
+    );
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('设置加密密码'), findsWidgets);
+    expect(s3.configured?.region, 'cn-hangzhou');
+  });
+
+  testWidgets('rejects IPv6 endpoint with virtual-hosted addressing', (
+    tester,
+  ) async {
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+    await selectProvider(tester, '阿里云 OSS');
+    await tester.enterText(
+      find.byKey(const Key('onboarding_endpoint')),
+      'http://[::1]:9000',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_bucket')),
+      'photos',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_access_key')),
+      'AK',
+    );
+    await tester.enterText(
+      find.byKey(const Key('onboarding_secret_key')),
+      'SK',
+    );
+    await tester.tap(find.byKey(const Key('onboarding_storage_submit')));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('IPv6'), findsOneWidget);
+    expect(s3.testCalls, 0);
   });
 }

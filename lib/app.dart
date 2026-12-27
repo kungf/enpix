@@ -262,7 +262,11 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       final result =
           await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
       if (result != S3ConfigResult.configured || !mounted) return;
-      await syncKeystoreToS3(cred: cred, s3: ref.read(s3ServiceProvider));
+      await syncKeystoreToS3(
+        cred: cred,
+        s3: ref.read(s3ServiceProvider),
+        verifyRemoteIdentity: true,
+      );
       _log.info('Pending keystore sync completed');
     } on StateError catch (e) {
       _log.warning('Pending keystore sync skipped: ${e.message}');

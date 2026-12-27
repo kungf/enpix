@@ -363,7 +363,7 @@ void main() {
     expect(previewDecrypted, preview);
     // Original object itself is never re-uploaded.
     expect(
-      puts.where((r) => r.uri.path.contains('/files/')),
+      puts.where((r) => Uri.decodeFull(r.uri.path).contains('/files/')),
       isEmpty,
     );
   });
@@ -413,7 +413,10 @@ void main() {
     expect(result.thumbnailKey, legacyThumbKey);
     final puts = adapter.requests.where((r) => r.method == 'PUT').toList();
     expect(puts, hasLength(1));
-    expect(puts.single.uri.path, endsWith(legacyThumbKey));
+    expect(
+      Uri.decodeFull(puts.single.uri.path),
+      endsWith(legacyThumbKey),
+    );
   });
 
   test('remoteExists rejects when a missing preview cannot be regenerated',
@@ -473,7 +476,7 @@ void main() {
       expect(result.success, isTrue);
       final gets = adapter.requests
           .where((r) => r.method == 'GET')
-          .map((r) => r.uri.path);
+          .map((r) => Uri.decodeFull(r.uri.path));
       expect(
         gets,
         [
@@ -626,7 +629,9 @@ void main() {
       );
       expect(
         adapter.requests.where(
-          (r) => r.method == 'GET' && r.uri.path.endsWith(second.thumbnailKey!),
+          (r) =>
+              r.method == 'GET' &&
+              Uri.decodeFull(r.uri.path).endsWith(second.thumbnailKey!),
         ),
         hasLength(1),
       );
@@ -717,7 +722,9 @@ void main() {
       expect(results.where((r) => r.remoteExists), hasLength(1));
       expect(
         adapter.requests.where(
-          (r) => r.method == 'PUT' && r.uri.path.contains('/files/'),
+          (r) =>
+              r.method == 'PUT' &&
+              Uri.decodeFull(r.uri.path).contains('/files/'),
         ),
         hasLength(1),
       );
@@ -731,7 +738,9 @@ void main() {
       expect(result.success, isTrue);
       expect(
         adapter.requests.where(
-          (r) => r.method == 'GET' && r.uri.path.contains('/files/'),
+          (r) =>
+              r.method == 'GET' &&
+              Uri.decodeFull(r.uri.path).contains('/files/'),
         ),
         hasLength(2),
       );
@@ -756,7 +765,9 @@ void main() {
         thumbnailBytes: thumb,
         isVideo: true,
         isCancelled: () => adapter.requests.any(
-          (r) => r.method == 'GET' && r.uri.path.contains('/files/'),
+          (r) =>
+              r.method == 'GET' &&
+              Uri.decodeFull(r.uri.path).contains('/files/'),
         ),
       );
 

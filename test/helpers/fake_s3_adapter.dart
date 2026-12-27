@@ -159,7 +159,7 @@ class FakeS3Adapter implements HttpClientAdapter {
   ScriptedResponse? _handleDynamic(CapturedRequest request) {
     switch (request.method) {
       case 'HEAD':
-        final object = objects[request.uri.path];
+        final object = objects[_objectPath(request)];
         if (object == null) return const ScriptedResponse(404);
         return ScriptedResponse(
           200,
@@ -170,7 +170,7 @@ class FakeS3Adapter implements HttpClientAdapter {
           },
         );
       case 'GET':
-        final object = objects[request.uri.path];
+        final object = objects[_objectPath(request)];
         if (object == null) return const ScriptedResponse(404);
         return ScriptedResponse(
           200,
@@ -185,14 +185,14 @@ class FakeS3Adapter implements HttpClientAdapter {
             request.uri.queryParameters.containsKey('partNumber')) {
           return null;
         }
-        _storeObject(request.uri.path, request.body, request.headers);
+        _storeObject(_objectPath(request), request.body, request.headers);
         return const ScriptedResponse(200);
       case 'DELETE':
         final uploadId = request.uri.queryParameters['uploadId'];
         if (uploadId != null) {
           _uploads.remove(uploadId);
         } else {
-          objects.remove(request.uri.path);
+          objects.remove(_objectPath(request));
         }
         return const ScriptedResponse(204);
     }
@@ -210,7 +210,7 @@ class FakeS3Adapter implements HttpClientAdapter {
             Uint8List.fromList(request.body);
         return;
       }
-      _storeObject(request.uri.path, request.body, request.headers);
+      _storeObject(_objectPath(request), request.body, request.headers);
       return;
     }
     if (method == 'POST') {
@@ -220,7 +220,7 @@ class FakeS3Adapter implements HttpClientAdapter {
         final uploadId = match?.group(1);
         if (uploadId == null || uploadId.isEmpty) return;
         _uploads[uploadId] = _PendingUpload(
-          path: request.uri.path,
+          path: _objectPath(request),
           metadata: _metadataFromHeaders(request.headers),
         );
         return;
@@ -248,10 +248,15 @@ class FakeS3Adapter implements HttpClientAdapter {
       if (uploadId != null) {
         _uploads.remove(uploadId);
       } else {
-        objects.remove(request.uri.path);
+        objects.remove(_objectPath(request));
       }
     }
   }
+
+  /// S3 keys are stored decoded so requests with percent-encoded reserved
+  /// characters resolve to the same logical object.
+  String _objectPath(CapturedRequest request) =>
+      Uri.decodeFull(request.uri.path);
 
   void _storeObject(
     String path,

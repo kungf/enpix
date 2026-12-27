@@ -47,6 +47,7 @@ class S3ConfigService {
     }
 
     final region = await _creds.getS3Region() ?? 'default';
+    final usePathStyle = await _creds.getS3UsePathStyle() ?? true;
     // Stable path prefix — survives password change / recovery, unlike the
     // KEK fingerprint which changes and would orphan uploaded photos.
     final pathPrefix = await _creds.getPathPrefix();
@@ -60,6 +61,7 @@ class S3ConfigService {
         region: region,
         accessKey: s3Creds.accessKey,
         secretKey: s3Creds.secretKey,
+        usePathStyle: usePathStyle,
         updatedAt: DateTime.now().millisecondsSinceEpoch,
       ),
       kekFingerprint: pathPrefix,

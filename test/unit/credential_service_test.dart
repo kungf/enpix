@@ -767,4 +767,113 @@ void main() {
       },
     );
   });
+
+  group('keystore identity and overwrite guard', () {
+    Map<String, dynamic> decodePayload(Uint8List payload) =>
+        jsonDecode(utf8.decode(payload)) as Map<String, dynamic>;
+
+    test(
+      'hasPasswordKeystore requires password-wrapped material',
+      () async {
+        expect(await cred.hasPasswordKeystore(), isFalse);
+
+        await cred.setupDeviceKey();
+        expect(await cred.hasPasswordKeystore(), isFalse);
+
+        await cred.resetPassphrase('password one 123');
+        expect(await cred.hasPasswordKeystore(), isTrue);
+      },
+      timeout: slow,
+    );
+
+    test(
+      'buildKeystorePayload keeps vault_id stable across password changes',
+      () async {
+        await cred.setupPassphrase('old password 123');
+        final first = decodePayload(await cred.buildKeystorePayload());
+        expect(first['vault_id'], isA<String>());
+        expect((first['vault_id'] as String).isNotEmpty, isTrue);
+
+        await cred.resetPassphrase('new password 456');
+        final second = decodePayload(await cred.buildKeystorePayload());
+
+        expect(second['vault_id'], first['vault_id']);
+        expect(second['salt'], isNot(first['salt']));
+      },
+      timeout: slow,
+    );
+
+    test(
+      'restoreFromKeystore adopts payload vault_id and clears overwrite block',
+      () async {
+        await cred.markKeystoreOverwriteBlocked();
+        expect(await cred.isKeystoreOverwriteBlocked(), isTrue);
+
+        final sourceBacking = <String, String>{};
+        final source = CredentialService(
+          CryptoService(),
+          _stubStorage(sourceBacking),
+        );
+        await source.setupPassphrase('source password 123');
+        final payload = await source.buildKeystorePayload();
+        final sourceVaultId = decodePayload(payload)['vault_id'];
+
+        await cred.restoreFromKeystore('source password 123', payload);
+
+        expect(await cred.isKeystoreOverwriteBlocked(), isFalse);
+        final restored = decodePayload(await cred.buildKeystorePayload());
+        expect(restored['vault_id'], sourceVaultId);
+      },
+      timeout: slow,
+    );
+
+    test(
+      'restoring a legacy payload without vault_id generates an identity',
+      () async {
+        final sourceBacking = <String, String>{};
+        final source = CredentialService(
+          CryptoService(),
+          _stubStorage(sourceBacking),
+        );
+        await source.setupPassphrase('source password 123');
+        final raw = decodePayload(await source.buildKeystorePayload())
+          ..remove('vault_id');
+        final legacyPayload = Uint8List.fromList(utf8.encode(jsonEncode(raw)));
+
+        await cred.restoreFromKeystore('source password 123', legacyPayload);
+
+        final restored = decodePayload(await cred.buildKeystorePayload());
+        expect(restored['vault_id'], isA<String>());
+        expect((restored['vault_id'] as String).isNotEmpty, isTrue);
+        expect(restored['salt'], raw['salt']);
+        expect(restored['wrapped_master_key'], raw['wrapped_master_key']);
+      },
+      timeout: slow,
+    );
+
+    test('resetAll clears the overwrite guard flag', () async {
+      await cred.markKeystoreOverwriteBlocked();
+      expect(await cred.isKeystoreOverwriteBlocked(), isTrue);
+
+      await cred.clearKeystoreOverwriteBlocked();
+      expect(await cred.isKeystoreOverwriteBlocked(), isFalse);
+
+      await cred.markKeystoreOverwriteBlocked();
+      await cred.resetAll();
+      expect(await cred.isKeystoreOverwriteBlocked(), isFalse);
+      expect(backing.containsKey('vault_id_v1'), isFalse);
+    });
+  });
+
+  group('S3 addressing preference', () {
+    test('returns null until set, then persists true and false', () async {
+      expect(await cred.getS3UsePathStyle(), isNull);
+
+      await cred.saveS3UsePathStyle(false);
+      expect(await cred.getS3UsePathStyle(), isFalse);
+
+      await cred.saveS3UsePathStyle(true);
+      expect(await cred.getS3UsePathStyle(), isTrue);
+    });
+  });
 }

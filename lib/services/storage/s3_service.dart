@@ -9,7 +9,13 @@ import 'package:logging/logging.dart';
 import 'package:xml/xml.dart';
 import '../../core/errors/storage_exception.dart';
 import '../../domain/entities/storage_config.dart';
+import 's3_connection_diagnostics.dart';
 import 's3_key_layout.dart';
+import 's3_models.dart';
+import 's3_signer.dart';
+
+export 's3_connection_diagnostics.dart';
+export 's3_models.dart';
 
 class S3Service {
   final Logger _log = Logger('S3Service');
@@ -220,74 +226,48 @@ class S3Service {
 
   // ── HTTP operations ──
 
-  /// Test S3 connection and required permissions (HEAD, LIST, PUT, GET).
-  /// Returns a message describing the result. Throws on failure.
+  /// Test S3 connection and required permissions. Returns a summary string
+  /// on success; throws [StorageException] when any check fails.
   Future<String> testConnection() async {
+    final report = await diagnoseConnection();
+    if (!report.allOk) {
+      throw StorageException(message: report.failureSummary);
+    }
+    return '连接成功，权限正常';
+  }
+
+  /// Runs all permission probes and returns a per-check report.
+  Future<S3ConnectionReport> diagnoseConnection() {
     _ensureConfigured();
-    final bucket = _config!.bucketName;
-    const testKey = '.enpix-connection-test';
-    final testData = Uint8List.fromList([1, 2, 3, 4]);
+    return S3ConnectionDiagnostics(this).run();
+  }
 
-    // 1. HEAD bucket — test connectivity.
+  Future<void> headBucket() async {
+    _ensureConfigured();
+    final path = _bucketPath();
     try {
-      await _dio.head('/$bucket', options: _signedOptions('HEAD', '/$bucket'));
+      await _dio.head(_requestUrl(path), options: _signedOptions('HEAD', path));
     } on Exception catch (e) {
-      throw StorageException(message: '无法连接: $e', cause: e);
+      throw StorageException(message: 'HEAD bucket failed: $e', cause: e);
     }
+  }
 
-    // 2. LIST — test list permission.
+  Future<void> listBucketProbe() async {
+    _ensureConfigured();
+    final path = _bucketPath();
+    const query = {
+      'list-type': '2',
+      'prefix': 'enpix/',
+      'max-keys': '1',
+    };
     try {
-      final listPath = '/$bucket?list-type=2&max-keys=1';
-      await _dio.get(listPath, options: _signedOptions('GET', listPath));
-    } on Exception catch (e) {
-      throw StorageException(message: '无 LIST 权限: $e', cause: e);
-    }
-
-    // 3. PUT — test write permission.
-    try {
-      final sha = sha256.convert(testData).toString();
-      final objPath = '/$bucket/$testKey';
-      await _dio.put(
-        objPath,
-        data: Stream.value(testData),
-        options: _signedOptions(
-          'PUT',
-          objPath,
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': testData.length.toString(),
-            'x-amz-content-sha256': sha,
-          },
-          payloadHash: sha,
-        ),
+      await _dio.get(
+        _requestUrl(path, query),
+        options: _signedOptions('GET', path, query: query),
       );
     } on Exception catch (e) {
-      throw StorageException(message: '无写入权限: $e', cause: e);
+      throw StorageException(message: 'LIST failed: $e', cause: e);
     }
-
-    // 4. HEAD object — test head permission.
-    try {
-      final objPath = '/$bucket/$testKey';
-      await _dio.head(objPath, options: _signedOptions('HEAD', objPath));
-    } on Exception catch (e) {
-      throw StorageException(message: '无 HEAD 权限: $e', cause: e);
-    }
-
-    // 5. GET — test read permission.
-    try {
-      final objPath = '/$bucket/$testKey';
-      await _dio.get(objPath, options: _signedOptions('GET', objPath));
-    } on Exception catch (e) {
-      throw StorageException(message: '无读取权限: $e', cause: e);
-    }
-
-    // 6. Cleanup.
-    try {
-      final objPath = '/$bucket/$testKey';
-      await _dio.delete(objPath, options: _signedOptions('DELETE', objPath));
-    } catch (_) {}
-
-    return '连接成功，权限正常';
   }
 
   Future<void> putObject(
@@ -295,6 +275,46 @@ class S3Service {
     Uint8List data, {
     Map<String, String>? metadata,
     String? contentType,
+  }) async {
+    await _putObject(
+      key,
+      data,
+      metadata: metadata,
+      contentType: contentType,
+    );
+  }
+
+  /// PUT only if the object does not already exist via `If-None-Match: *`.
+  /// Returns false when the server reports a precondition failure (412/409).
+  Future<bool> putObjectIfAbsent(
+    String key,
+    Uint8List data, {
+    String? contentType,
+  }) async {
+    try {
+      await _putObject(
+        key,
+        data,
+        contentType: contentType,
+        ifNoneMatch: '*',
+      );
+      return true;
+    } on StorageException catch (e) {
+      final cause = e.cause;
+      if (cause is DioException) {
+        final status = cause.response?.statusCode;
+        if (status == 412 || status == 409) return false;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _putObject(
+    String key,
+    Uint8List data, {
+    Map<String, String>? metadata,
+    String? contentType,
+    String? ifNoneMatch,
   }) async {
     _ensureConfigured();
     _log.info('PUT $key (${data.length} bytes)');
@@ -305,18 +325,20 @@ class S3Service {
         'Content-Type': contentType ?? 'application/octet-stream',
         'Content-Length': body.length.toString(),
         'x-amz-content-sha256': sha,
+        if (ifNoneMatch != null) 'If-None-Match': ifNoneMatch,
       };
       if (metadata != null) {
         for (final e in metadata.entries) {
           extraHeaders['x-amz-meta-${e.key}'] = e.value;
         }
       }
+      final path = _objectPath(key);
       await _dio.put(
-        '/${_config!.bucketName}/$key',
+        _requestUrl(path),
         data: Stream.value(body),
         options: _signedOptions(
           'PUT',
-          '/${_config!.bucketName}/$key',
+          path,
           headers: extraHeaders,
           payloadHash: sha,
         ),
@@ -329,10 +351,10 @@ class S3Service {
   Future<Uint8List> getObject(String key) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key';
+      final path = _objectPath(key);
       final signed = _signedOptions('GET', path);
       signed.responseType = ResponseType.bytes;
-      final r = await _dio.get(path, options: signed);
+      final r = await _dio.get(_requestUrl(path), options: signed);
       return Uint8List.fromList(r.data is List<int> ? r.data as List<int> : []);
     } catch (e) {
       throw StorageException(message: 'GET failed: $key — $e', cause: e);
@@ -346,10 +368,13 @@ class S3Service {
   Future<Stream<List<int>>> openObjectStream(String key) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key';
+      final path = _objectPath(key);
       final signed = _signedOptions('GET', path);
       signed.responseType = ResponseType.stream;
-      final r = await _dio.get<ResponseBody>(path, options: signed);
+      final r = await _dio.get<ResponseBody>(
+        _requestUrl(path),
+        options: signed,
+      );
       final body = r.data;
       if (body == null) return const Stream<List<int>>.empty();
       return body.stream.handleError((Object error, StackTrace stackTrace) {
@@ -373,8 +398,11 @@ class S3Service {
   Future<S3ObjectHead> headObjectInfo(String key) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key';
-      final r = await _dio.head(path, options: _signedOptions('HEAD', path));
+      final path = _objectPath(key);
+      final r = await _dio.head(
+        _requestUrl(path),
+        options: _signedOptions('HEAD', path),
+      );
       final meta = <String, String>{};
       r.headers.forEach((n, v) {
         if (n.startsWith('x-amz-meta-')) meta[n] = v.join(',');
@@ -398,8 +426,11 @@ class S3Service {
   Future<bool> objectExists(String key) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key';
-      await _dio.head(path, options: _signedOptions('HEAD', path));
+      final path = _objectPath(key);
+      await _dio.head(
+        _requestUrl(path),
+        options: _signedOptions('HEAD', path),
+      );
       return true;
     } on DioException catch (e) {
       final status = e.response?.statusCode;
@@ -414,8 +445,11 @@ class S3Service {
   Future<bool> objectExistsStrict(String key) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key';
-      await _dio.head(path, options: _signedOptions('HEAD', path));
+      final path = _objectPath(key);
+      await _dio.head(
+        _requestUrl(path),
+        options: _signedOptions('HEAD', path),
+      );
       return true;
     } on DioException catch (e) {
       if (e.response?.statusCode == 404) return false;
@@ -428,8 +462,11 @@ class S3Service {
   Future<void> deleteObject(String key) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key';
-      await _dio.delete(path, options: _signedOptions('DELETE', path));
+      final path = _objectPath(key);
+      await _dio.delete(
+        _requestUrl(path),
+        options: _signedOptions('DELETE', path),
+      );
       _log.info('DELETED: $key');
     } catch (e) {
       throw StorageException(message: 'DELETE failed: $key — $e', cause: e);
@@ -450,7 +487,8 @@ class S3Service {
     _ensureConfigured();
     _log.info('MULTIPART INIT: $key');
     try {
-      final path = '/${_config!.bucketName}/$key?uploads';
+      final path = _objectPath(key);
+      const query = {'uploads': ''};
       final empty = Uint8List(0);
       final sha = sha256.convert(empty).toString();
       final extraHeaders = <String, String>{
@@ -464,11 +502,12 @@ class S3Service {
         }
       }
       final r = await _dio.post(
-        path,
+        _requestUrl(path, query),
         data: Stream.value(empty),
         options: _signedOptions(
           'POST',
           path,
+          query: query,
           headers: extraHeaders,
           payloadHash: sha,
         ),
@@ -500,15 +539,19 @@ class S3Service {
   ) async {
     _ensureConfigured();
     try {
-      final path =
-          '/${_config!.bucketName}/$key?partNumber=$partNumber&uploadId=$uploadId';
+      final path = _objectPath(key);
+      final query = {
+        'partNumber': '$partNumber',
+        'uploadId': uploadId,
+      };
       final sha = sha256.convert(data).toString();
       final r = await _dio.put(
-        path,
+        _requestUrl(path, query),
         data: Stream.value(data),
         options: _signedOptions(
           'PUT',
           path,
+          query: query,
           headers: {
             'Content-Length': data.length.toString(),
             'x-amz-content-sha256': sha,
@@ -539,7 +582,8 @@ class S3Service {
   ) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key?uploadId=$uploadId';
+      final path = _objectPath(key);
+      final query = {'uploadId': uploadId};
       final builder = XmlBuilder();
       builder.element(
         'CompleteMultipartUpload',
@@ -560,11 +604,12 @@ class S3Service {
       );
       final sha = sha256.convert(body).toString();
       await _dio.post(
-        path,
+        _requestUrl(path, query),
         data: Stream.value(body),
         options: _signedOptions(
           'POST',
           path,
+          query: query,
           headers: {
             'Content-Type': 'application/xml',
             'Content-Length': body.length.toString(),
@@ -590,8 +635,12 @@ class S3Service {
   Future<void> abortMultipartUpload(String key, String uploadId) async {
     _ensureConfigured();
     try {
-      final path = '/${_config!.bucketName}/$key?uploadId=$uploadId';
-      await _dio.delete(path, options: _signedOptions('DELETE', path));
+      final path = _objectPath(key);
+      final query = {'uploadId': uploadId};
+      await _dio.delete(
+        _requestUrl(path, query),
+        options: _signedOptions('DELETE', path, query: query),
+      );
       _log.info('MULTIPART ABORT: $key');
     } on Exception catch (e) {
       throw StorageException(
@@ -608,21 +657,19 @@ class S3Service {
     String? continuationToken;
 
     do {
-      final queryParts = <String>[
-        'list-type=2',
-        'prefix=$prefix',
-        'max-keys=1000',
-      ];
-      if (continuationToken != null) {
-        queryParts.add('continuation-token=$continuationToken');
-      }
-      // Sort for consistent signing.
-      queryParts.sort();
-      final query = queryParts.join('&');
-      final path = '/${_config!.bucketName}?$query';
+      final query = <String, String>{
+        'list-type': '2',
+        'prefix': prefix,
+        'max-keys': '1000',
+        if (continuationToken != null) 'continuation-token': continuationToken,
+      };
+      final path = _bucketPath();
 
       try {
-        final r = await _dio.get(path, options: _signedOptions('GET', path));
+        final r = await _dio.get(
+          _requestUrl(path, query),
+          options: _signedOptions('GET', path, query: query),
+        );
         final body = r.data is String ? r.data as String : r.data.toString();
         final doc = XmlDocument.parse(body);
 
@@ -663,163 +710,69 @@ class S3Service {
     return results;
   }
 
-  // ── AWS Signature V4 ──
+  // ── Addressing & signing ──
+
+  String _addressingHost(Uri endpoint) {
+    if (_config!.usePathStyle) return endpoint.host;
+    return '${_config!.bucketName}.${endpoint.host}';
+  }
+
+  String _requestUrl(String logicalPath, [Map<String, String>? query]) {
+    final endpoint = Uri.parse(_config!.endpointUrl);
+    final host = _formatHost(_addressingHost(endpoint));
+    final port = endpoint.hasPort ? ':${endpoint.port}' : '';
+    final encodedPath = S3Signer.encodePath(logicalPath);
+    final canonicalQuery = S3Signer.canonicalizeQueryParams(query ?? const {});
+    final suffix = canonicalQuery.isEmpty ? '' : '?$canonicalQuery';
+    return '${endpoint.scheme}://$host$port$encodedPath$suffix';
+  }
+
+  String _signedHost() {
+    final endpoint = Uri.parse(_config!.endpointUrl);
+    final host = _formatHost(_addressingHost(endpoint));
+    return endpoint.hasPort ? '$host:${endpoint.port}' : host;
+  }
+
+  static String _formatHost(String host) {
+    if (host.contains(':') && !host.startsWith('[')) return '[$host]';
+    return host;
+  }
+
+  /// Release the underlying HTTP client. Useful for short-lived probe clients.
+  void close() {
+    _dio.close(force: true);
+  }
+
+  String _objectPath(String key) {
+    if (_config!.usePathStyle) {
+      return '/${_config!.bucketName}/$key';
+    }
+    return '/$key';
+  }
+
+  String _bucketPath() {
+    return _config!.usePathStyle ? '/${_config!.bucketName}' : '/';
+  }
 
   Options _signedOptions(
     String method,
-    String path, {
+    String logicalPath, {
+    Map<String, String>? query,
     Map<String, String>? headers,
     String? payloadHash,
   }) {
-    final cfg = _config!;
-    final host = Uri.parse(cfg.endpointUrl).host;
-    final port = Uri.parse(cfg.endpointUrl).hasPort
-        ? ':${Uri.parse(cfg.endpointUrl).port}'
-        : '';
-    final now = DateTime.now().toUtc();
-    final amzDate = _fmt(now);
-    final dateStamp =
-        '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
-    const service = 's3';
-    final region = cfg.region.isNotEmpty ? cfg.region : 'default';
-    final contentSha256 = payloadHash ?? 'UNSIGNED-PAYLOAD';
-
-    // Canonical headers (sorted alphabetically)
-    final signedHdrs = <String, String>{'host': '$host$port'};
-    if (headers != null) signedHdrs.addAll(headers);
-    signedHdrs['x-amz-content-sha256'] = contentSha256;
-    signedHdrs['x-amz-date'] = amzDate;
-
-    final sortedKeys = signedHdrs.keys.toList()..sort();
-    final canonicalHeaders = sortedKeys
-        .map((k) => '${k.toLowerCase()}:${signedHdrs[k]!.trim()}')
-        .join('\n');
-    final signedHeadersStr = sortedKeys.map((k) => k.toLowerCase()).join(';');
-
-    // Canonical request — split path and query string.
-    // Encode query values to match Dio's URL encoding behavior.
-    final parts = path.split('?');
-    final canonicalPath = _uriEncodePath(parts[0]);
-    var canonicalQuery = '';
-    if (parts.length > 1) {
-      final params = parts[1].split('&').map((p) {
-        final eqIdx = p.indexOf('=');
-        if (eqIdx >= 0) {
-          final key = p.substring(0, eqIdx);
-          final val = p.substring(eqIdx + 1);
-          return '$key=${Uri.encodeComponent(val)}';
-        }
-        return p;
-      }).toList()
-        ..sort();
-      canonicalQuery = params.join('&');
-    }
-
-    final canonicalRequest = [
-      method,
-      canonicalPath,
-      canonicalQuery,
-      '$canonicalHeaders\n',
-      signedHeadersStr,
-      contentSha256,
-    ].join('\n');
-
-    // String to sign
-    const algorithm = 'AWS4-HMAC-SHA256';
-    final credentialScope = '$dateStamp/$region/$service/aws4_request';
-    final stringToSign = [
-      algorithm,
-      amzDate,
-      credentialScope,
-      sha256.convert(utf8.encode(canonicalRequest)).toString(),
-    ].join('\n');
-
-    // Signing key
-    final kDate = Hmac(sha256, utf8.encode('AWS4${cfg.secretKey}'))
-        .convert(utf8.encode(dateStamp))
-        .bytes;
-    final kRegion = Hmac(sha256, kDate).convert(utf8.encode(region)).bytes;
-    final kService = Hmac(sha256, kRegion).convert(utf8.encode(service)).bytes;
-    final signingKey =
-        Hmac(sha256, kService).convert(utf8.encode('aws4_request')).bytes;
-
-    // Signature
-    final signature =
-        Hmac(sha256, signingKey).convert(utf8.encode(stringToSign)).toString();
-
-    // Authorization header
-    final authHeader =
-        '$algorithm Credential=${cfg.accessKey}/$credentialScope, SignedHeaders=$signedHeadersStr, Signature=$signature';
-
-    return Options(
+    return S3Signer.sign(
+      config: _config!,
       method: method,
-      headers: {
-        ...signedHdrs,
-        'Authorization': authHeader,
-        'Content-Type': headers?['Content-Type'] ?? 'application/octet-stream',
-      },
+      encodedPath: S3Signer.encodePath(logicalPath),
+      canonicalQuery: S3Signer.canonicalizeQueryParams(query ?? const {}),
+      host: _signedHost(),
+      headers: headers,
+      payloadHash: payloadHash,
     );
-  }
-
-  String _uriEncodePath(String path) {
-    return path
-        .split('/')
-        .map((seg) => seg.isEmpty ? '' : Uri.encodeComponent(seg))
-        .join('/');
-  }
-
-  String _fmt(DateTime dt) {
-    return '${dt.year}${dt.month.toString().padLeft(2, '0')}${dt.day.toString().padLeft(2, '0')}'
-        'T${dt.hour.toString().padLeft(2, '0')}${dt.minute.toString().padLeft(2, '0')}${dt.second.toString().padLeft(2, '0')}Z';
   }
 
   void _ensureConfigured() {
     if (_config == null) throw const StorageNotConfiguredException();
   }
-}
-
-/// Result of a HEAD request: user metadata plus size when the server
-/// provided `Content-Length`.
-class S3ObjectHead {
-  const S3ObjectHead({required this.metadata, this.contentLength});
-
-  final Map<String, String> metadata;
-  final int? contentLength;
-}
-
-/// Minimal representation of an S3 object from ListObjects.
-class S3Object {
-  final String key;
-  final int size;
-  final String lastModified;
-
-  const S3Object({
-    required this.key,
-    required this.size,
-    required this.lastModified,
-  });
-}
-
-/// One uploaded part of a multipart upload: its 1-based number and the
-/// ETag the server returned when it was stored.
-class S3Part {
-  final int partNumber;
-  final String etag;
-
-  const S3Part(this.partNumber, this.etag);
-}
-
-/// Correlated object keys for one device prefix and one file id.
-class S3KeySet {
-  const S3KeySet({
-    required this.deviceId,
-    required this.originalKey,
-    required this.thumbnailKey,
-    required this.previewKey,
-  });
-
-  final String? deviceId;
-  final String originalKey;
-  final String thumbnailKey;
-  final String previewKey;
 }

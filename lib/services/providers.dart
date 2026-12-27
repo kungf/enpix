@@ -8,6 +8,7 @@ import 'media/photo_permission_service.dart';
 import 'network/network_guard.dart';
 import 'onboarding/onboarding_service.dart';
 import 'settings/upload_settings_provider.dart';
+import 'storage/s3_provider_presets.dart';
 import 'storage/s3_service.dart';
 import 'upload/upload_tracker.dart';
 import 'cache/file_thumbnail_store.dart';
@@ -49,6 +50,19 @@ final credentialServiceProvider = Provider<CredentialService>((ref) {
 });
 
 final s3ServiceProvider = Provider<S3Service>((ref) => S3Service());
+
+/// Factory for short-lived S3 clients (connection tests/guards) that should
+/// not mutate the shared [s3ServiceProvider] configuration.
+typedef S3ClientFactory = S3Service Function();
+
+final s3ClientFactoryProvider = Provider<S3ClientFactory>((ref) {
+  return () => S3Service();
+});
+
+/// Bundled S3 provider presets (MinIO, AWS, Aliyun OSS, Tencent COS, TOS).
+final s3ProviderCatalogProvider = FutureProvider<S3ProviderCatalog>((ref) {
+  return S3ProviderCatalog.load();
+});
 
 final uploadTrackerProvider = Provider<UploadTracker>((ref) => UploadTracker());
 
