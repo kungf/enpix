@@ -1,7 +1,10 @@
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:enpix/core/constants/app_constants.dart';
+import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
@@ -13,8 +16,16 @@ Uint8List _jpeg() => Uint8List.fromList([0xFF, 0xD8, 0xFF, 0x01]);
 
 class _FakeS3 extends S3Service {
   Map<String, String> headResult = const {};
+  List<Map<String, String>>? headQueue;
+  List<int?>? headLengthQueue;
+  int? headContentLength;
+  Object? headError;
   Uint8List getResult = Uint8List(0);
+  List<Uint8List>? getQueue;
+  List<S3Object> listResult = const [];
+  final Set<String> delete403Keys = {};
   final List<String> deletedKeys = [];
+  final List<String> getKeys = [];
   int headCalls = 0;
   int getCalls = 0;
   int listCalls = 0;
@@ -22,23 +33,46 @@ class _FakeS3 extends S3Service {
   @override
   Future<List<S3Object>> listObjects(String prefix) async {
     listCalls++;
-    return const [];
+    return listResult;
   }
 
   @override
-  Future<Map<String, String>> headObject(String key) async {
+  Future<S3ObjectHead> headObjectInfo(String key) async {
     headCalls++;
-    return headResult;
+    final error = headError;
+    if (error != null) throw error;
+    int? length = headContentLength;
+    final lengths = headLengthQueue;
+    if (lengths != null && lengths.isNotEmpty) {
+      length = lengths.removeAt(0);
+    }
+    final queue = headQueue;
+    final metadata =
+        queue != null && queue.isNotEmpty ? queue.removeAt(0) : headResult;
+    return S3ObjectHead(metadata: metadata, contentLength: length);
   }
 
   @override
   Future<Uint8List> getObject(String key) async {
     getCalls++;
+    getKeys.add(key);
+    final queue = getQueue;
+    if (queue != null && queue.isNotEmpty) return queue.removeAt(0);
     return getResult;
   }
 
   @override
   Future<void> deleteObject(String key) async {
+    if (delete403Keys.contains(key)) {
+      final dioError = DioException(
+        requestOptions: RequestOptions(path: '/$key'),
+        response: Response<int>(
+          requestOptions: RequestOptions(path: '/'),
+          statusCode: 403,
+        ),
+      );
+      throw StorageException(message: 'forbidden', cause: dioError);
+    }
     deletedKeys.add(key);
   }
 }
@@ -223,10 +257,358 @@ void main() {
     expect(report.deleted, 1);
     expect(report.failures, isEmpty);
     expect(s3.deletedKeys, [
-      'enpix/dev/files/20260307/abc.enc',
       'enpix/dev/thumbs/20260307/abc_thumb.enc',
+      'enpix/dev/previews/20260307/abc_preview.enc',
+      'enpix/dev/files/20260307/abc.enc',
     ]);
     expect(store.deleted, ['abc']);
+  });
+
+  test('delete ignores 403 on derived objects and skips preview for videos',
+      () async {
+    final s3 = _FakeS3()
+      ..delete403Keys.addAll({
+        'enpix/dev/thumbs/20260307/abc_thumb.enc',
+        'enpix/dev/previews/20260307/abc_preview.enc',
+        'enpix/dev/thumbs/20260307/vid_thumb.enc',
+      });
+    final store = _FakeStore();
+    final repo = _repo(
+      crypto: CryptoService(),
+      master: Uint8List(32),
+      s3: s3,
+      store: store,
+    );
+    final video = CloudMedia(
+      fileId: 'vid',
+      thumbnailKey: 'enpix/dev/thumbs/20260307/vid_thumb.enc',
+      originalKey: 'enpix/dev/files/20260307/vid.enc',
+      deviceId: 'dev',
+      createdAt: DateTime(2026, 3, 7),
+      thumbnailSize: 4,
+      isVideo: true,
+      mimeType: 'video/quicktime',
+    );
+
+    final report = await repo.deleteAll([_media(), video]);
+
+    expect(report.deleted, 2);
+    expect(report.failures, isEmpty);
+    expect(
+      s3.deletedKeys,
+      [
+        'enpix/dev/files/20260307/abc.enc',
+        'enpix/dev/files/20260307/vid.enc',
+      ],
+    );
+  });
+
+  group('viewer content metadata', () {
+    test('returns mime type and video flag from object metadata', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final plain = Uint8List.fromList([4, 5, 6, 7]);
+      final dek = crypto.generateDek();
+      final nonce = crypto.generateNonce();
+      final encrypted = await crypto.encrypt(plain, dek, nonce);
+      final wrapped = await crypto.wrapKey(dek, master);
+      final hash = CryptoService.b64Encode(await crypto.hash(plain));
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrapped),
+          'x-amz-meta-hash': hash,
+          'x-amz-meta-mimetype': 'video/quicktime',
+          'x-amz-meta-isvideo': 'true',
+          'x-amz-meta-filename': 'clip.MOV',
+        }
+        ..getResult = encrypted;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      final content = await repo.fetchOriginal(_media());
+
+      expect(content.isVideo, isTrue);
+      expect(content.mimeType, 'video/quicktime');
+      expect(content.fileName, 'clip.MOV');
+      expect(content.hashVerified, isTrue);
+    });
+
+    test('fetchViewerContent prefers the JPEG preview for HEIC originals',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final preview = _jpeg();
+      final previewHash = CryptoService.b64Encode(await crypto.hash(preview));
+      final originalDek = crypto.generateDek();
+      final wrappedOriginal = await crypto.wrapKey(originalDek, master);
+      final encryptedPreview = await crypto.encrypt(
+        preview,
+        originalDek,
+        crypto.generateNonce(),
+      );
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrappedOriginal),
+          'x-amz-meta-mimetype': 'image/heic',
+          'x-amz-meta-isvideo': 'false',
+          'x-amz-meta-haspreview': 'true',
+          'x-amz-meta-filename': 'IMG_0001.HEIC',
+        }
+        ..getResult = encryptedPreview;
+      // First HEAD is the original; second HEAD is the preview.
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+      s3.headQueue = [
+        s3.headResult,
+        {'x-amz-meta-hash': previewHash},
+      ];
+
+      final content = await repo.fetchViewerContent(_media());
+
+      expect(content.bytes, preview);
+      expect(content.isVideo, isFalse);
+      expect(content.mimeType, 'image/jpeg');
+      expect(content.fileName, 'IMG_0001.HEIC');
+      expect(s3.getKeys, [
+        'enpix/dev/previews/20260307/abc_preview.enc',
+      ]);
+    });
+
+    test('fetchViewerContent finds a preview for legacy HEIC without flag',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final preview = _jpeg();
+      final previewHash = CryptoService.b64Encode(await crypto.hash(preview));
+      final originalDek = crypto.generateDek();
+      final wrappedOriginal = await crypto.wrapKey(originalDek, master);
+      final encryptedPreview = await crypto.encrypt(
+        preview,
+        originalDek,
+        crypto.generateNonce(),
+      );
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrappedOriginal),
+          'x-amz-meta-mimetype': 'image/heic',
+          'x-amz-meta-filename': 'IMG_0001.HEIC',
+        }
+        ..getResult = encryptedPreview;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+      s3.headQueue = [
+        s3.headResult,
+        {'x-amz-meta-hash': previewHash},
+      ];
+
+      final content = await repo.fetchViewerContent(_media());
+
+      expect(content.bytes, preview);
+      expect(content.mimeType, 'image/jpeg');
+    });
+
+    test('falls back to the original when preview uses a different DEK',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final originalPlain = Uint8List.fromList([4, 5, 6, 7]);
+      final originalDek = crypto.generateDek();
+      final wrappedOriginal = await crypto.wrapKey(originalDek, master);
+      final encryptedOriginal = await crypto.encrypt(
+        originalPlain,
+        originalDek,
+        crypto.generateNonce(),
+      );
+      final originalHash =
+          CryptoService.b64Encode(await crypto.hash(originalPlain));
+      final encryptedPreview = await crypto.encrypt(
+        _jpeg(),
+        crypto.generateDek(),
+        crypto.generateNonce(),
+      );
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(wrappedOriginal),
+          'x-amz-meta-mimetype': 'image/heic',
+          'x-amz-meta-haspreview': 'true',
+          'x-amz-meta-hash': originalHash,
+        }
+        ..getQueue = [encryptedPreview, encryptedOriginal];
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+      s3.headQueue = [s3.headResult, const {}];
+
+      final content = await repo.fetchViewerContent(_media());
+
+      expect(content.bytes, originalPlain);
+      expect(content.hashVerified, isTrue);
+      expect(s3.getKeys, [
+        'enpix/dev/previews/20260307/abc_preview.enc',
+        'enpix/dev/files/20260307/abc.enc',
+      ]);
+    });
+
+    test('fetchPreview rejects a tampered preview hash', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final preview = _jpeg();
+      final originalDek = crypto.generateDek();
+      final wrappedOriginal = await crypto.wrapKey(originalDek, master);
+      final encryptedPreview = await crypto.encrypt(
+        preview,
+        originalDek,
+        crypto.generateNonce(),
+      );
+      final wrongHash = CryptoService.b64Encode(
+        await crypto.hash(Uint8List.fromList([1, 1, 1, 1])),
+      );
+      final s3 = _FakeS3()
+        ..headQueue = [
+          {'x-amz-meta-hash': wrongHash},
+        ]
+        ..getResult = encryptedPreview;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      await expectLater(
+        repo.fetchPreview(
+          _media(),
+          CryptoService.b64Encode(wrappedOriginal),
+        ),
+        throwsA(isA<CloudMediaException>()),
+      );
+    });
+
+    test('fetchPreview rejects non-JPEG plaintext', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final originalDek = crypto.generateDek();
+      final wrappedOriginal = await crypto.wrapKey(originalDek, master);
+      final plain = Uint8List.fromList([1, 2, 3, 4]);
+      final hash = CryptoService.b64Encode(await crypto.hash(plain));
+      final encrypted = await crypto.encrypt(
+        plain,
+        originalDek,
+        crypto.generateNonce(),
+      );
+      final s3 = _FakeS3()
+        ..headQueue = [
+          {'x-amz-meta-hash': hash},
+        ]
+        ..getResult = encrypted;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      await expectLater(
+        repo.fetchPreview(
+          _media(),
+          CryptoService.b64Encode(wrappedOriginal),
+        ),
+        throwsA(
+          isA<CloudMediaException>().having(
+            (e) => e.message,
+            'message',
+            contains('格式'),
+          ),
+        ),
+      );
+    });
+
+    test('fetchOriginal rejects objects above the download cap before GET',
+        () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final s3 = _FakeS3()
+        ..headResult = {
+          'x-amz-meta-dek': CryptoService.b64Encode(Uint8List(72)),
+        }
+        ..headContentLength = AppConstants.maxInMemoryDownloadBytes + 1024;
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      await expectLater(
+        repo.fetchOriginal(_media()),
+        throwsA(
+          isA<CloudMediaException>().having(
+            (e) => e.message,
+            'message',
+            contains('过大'),
+          ),
+        ),
+      );
+      expect(s3.getCalls, 0);
+    });
+
+    test('fetchPreview returns null when there is no preview object', () async {
+      final crypto = CryptoService();
+      final master = crypto.generateMasterKey();
+      final dioError = DioException(
+        requestOptions: RequestOptions(path: '/bucket/preview'),
+        response: Response<int>(
+          requestOptions: RequestOptions(path: '/'),
+          statusCode: 404,
+        ),
+      );
+      final s3 = _FakeS3()
+        ..headError = StorageException(
+          message: 'Object not found',
+          cause: dioError,
+        );
+      final repo = _repo(crypto: crypto, master: master, s3: s3);
+
+      expect(
+        await repo.fetchPreview(_media(), 'wrapped-dek'),
+        isNull,
+      );
+    });
+  });
+
+  test('loadThumbnail caches video metadata from the thumbnail object',
+      () async {
+    final crypto = CryptoService();
+    final master = crypto.generateMasterKey();
+    final thumb = await _encryptedThumb(crypto, master);
+    final s3 = _FakeS3()
+      ..headResult = {
+        ...thumb.head,
+        'x-amz-meta-mimetype': 'video/quicktime',
+        'x-amz-meta-isvideo': 'true',
+      }
+      ..getResult = thumb.body;
+    final store = _FakeStore();
+    final repo = _repo(crypto: crypto, master: master, s3: s3, store: store);
+
+    await repo.loadThumbnail(_media());
+
+    final record = store.savedRecords['abc']!;
+    expect(record.isVideo, isTrue);
+    expect(record.mimeType, 'video/quicktime');
+  });
+
+  test('listThumbnails merges cached video metadata into listed items',
+      () async {
+    final s3 = _FakeS3()
+      ..listResult = const [
+        S3Object(
+          key: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+          size: 4,
+          lastModified: '2026-03-07T12:00:00Z',
+        ),
+      ];
+    final store = _FakeStore()
+      ..savedRecords['abc'] = const ThumbnailRecord(
+        fileId: 'abc',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+        mimeType: 'video/quicktime',
+        isVideo: true,
+        thumbnailSize: 4,
+        cachedAtMs: 0,
+        lastAccessedAtMs: 0,
+      );
+    final repo = _repo(
+      crypto: CryptoService(),
+      master: Uint8List(32),
+      s3: s3,
+      store: store,
+    );
+
+    final items = await repo.listThumbnails();
+
+    expect(items.single.isVideo, isTrue);
+    expect(items.single.mimeType, 'video/quicktime');
   });
 
   test('does not cache when decryption fails', () async {

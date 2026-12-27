@@ -8,6 +8,7 @@ import 'package:logging/logging.dart';
 import 'package:xml/xml.dart';
 import '../../core/errors/storage_exception.dart';
 import '../../domain/entities/storage_config.dart';
+import 's3_key_layout.dart';
 
 class S3Service {
   final Logger _log = Logger('S3Service');
@@ -92,7 +93,7 @@ class S3Service {
     final prefixSeg =
         prefix.isEmpty ? '' : (prefix.endsWith('/') ? prefix : '$prefix/');
     final device = deviceId ?? 'unknown-device';
-    return 'enpix/$prefixSeg$device';
+    return '$kEnpixRoot/$prefixSeg$device';
   }
 
   static String generateKey(
@@ -104,7 +105,7 @@ class S3Service {
     final base = _keyBase(prefix, deviceId);
     final date =
         '${createdAt.year}${createdAt.month.toString().padLeft(2, '0')}${createdAt.day.toString().padLeft(2, '0')}';
-    return '$base/files/$date/$fileId.enc';
+    return '$base/$kOriginalsSegment/$date/$fileId$kEncryptedSuffix';
   }
 
   String makeKey(String fileId, DateTime createdAt) {
@@ -126,11 +127,34 @@ class S3Service {
     final base = _keyBase(prefix, deviceId);
     final date =
         '${createdAt.year}${createdAt.month.toString().padLeft(2, '0')}${createdAt.day.toString().padLeft(2, '0')}';
-    return '$base/thumbs/$date/${fileId}_thumb.enc';
+    return '$base/$kThumbnailsSegment/$date/$fileId$kThumbnailSuffix';
   }
 
   String makeThumbKey(String fileId, DateTime createdAt) {
     return generateThumbKey(
+      _pathPrefix ?? '',
+      fileId,
+      createdAt,
+      deviceId: _deviceId,
+    );
+  }
+
+  /// Generate S3 key for a JPEG viewing preview of a non-web-safe original
+  /// (HEIC/HEIF/RAW/TIFF).
+  static String generatePreviewKey(
+    String prefix,
+    String fileId,
+    DateTime createdAt, {
+    String? deviceId,
+  }) {
+    final base = _keyBase(prefix, deviceId);
+    final date =
+        '${createdAt.year}${createdAt.month.toString().padLeft(2, '0')}${createdAt.day.toString().padLeft(2, '0')}';
+    return '$base/$kPreviewsSegment/$date/$fileId$kPreviewSuffix';
+  }
+
+  String makePreviewKey(String fileId, DateTime createdAt) {
+    return generatePreviewKey(
       _pathPrefix ?? '',
       fileId,
       createdAt,
@@ -145,7 +169,7 @@ class S3Service {
     String? deviceId,
   }) {
     final base = _keyBase(prefix, deviceId);
-    return '$base/debug/$fileName';
+    return '$base/$kDebugSegment/$fileName';
   }
 
   String makeDebugKey(String fileName) {
@@ -278,6 +302,13 @@ class S3Service {
   }
 
   Future<Map<String, String>> headObject(String key) async {
+    final head = await headObjectInfo(key);
+    return head.metadata;
+  }
+
+  /// HEADs an object and returns both user metadata and `Content-Length`.
+  /// Callers use the length to bound downloads before issuing a GET.
+  Future<S3ObjectHead> headObjectInfo(String key) async {
     _ensureConfigured();
     try {
       final path = '/${_config!.bucketName}/$key';
@@ -286,7 +317,9 @@ class S3Service {
       r.headers.forEach((n, v) {
         if (n.startsWith('x-amz-meta-')) meta[n] = v.join(',');
       });
-      return meta;
+      final lengthRaw = r.headers.value('content-length');
+      final contentLength = int.tryParse(lengthRaw ?? '');
+      return S3ObjectHead(metadata: meta, contentLength: contentLength);
     } on DioException catch (e) {
       if (e.response?.statusCode == 404) {
         throw StorageException(message: 'Object not found: $key', cause: e);
@@ -681,6 +714,15 @@ class S3Service {
   void _ensureConfigured() {
     if (_config == null) throw const StorageNotConfiguredException();
   }
+}
+
+/// Result of a HEAD request: user metadata plus size when the server
+/// provided `Content-Length`.
+class S3ObjectHead {
+  const S3ObjectHead({required this.metadata, this.contentLength});
+
+  final Map<String, String> metadata;
+  final int? contentLength;
 }
 
 /// Minimal representation of an S3 object from ListObjects.

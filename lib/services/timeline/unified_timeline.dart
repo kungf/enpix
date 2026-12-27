@@ -14,6 +14,23 @@ enum TimelineItemStatus {
   cloudOnly,
 }
 
+/// Type filter applied to the unified local + cloud timeline.
+enum TimelineTypeFilter { all, photos, videos }
+
+/// Keeps cloud media matching [filter] (photos vs videos vs all).
+List<CloudMedia> filterCloudMediaForTimeline(
+  Iterable<CloudMedia> items,
+  TimelineTypeFilter filter,
+) {
+  return switch (filter) {
+    TimelineTypeFilter.all => List<CloudMedia>.of(items),
+    TimelineTypeFilter.photos =>
+      List<CloudMedia>.of(items.where((item) => !item.isVideo)),
+    TimelineTypeFilter.videos =>
+      List<CloudMedia>.of(items.where((item) => item.isVideo)),
+  };
+}
+
 /// Minimal local-library input needed to merge with cloud media.
 class TimelineLocalPhoto {
   const TimelineLocalPhoto({
@@ -155,6 +172,7 @@ List<TimelineDaySection> buildUnifiedTimeline({
         createdAt: media.createdAt,
         status: TimelineItemStatus.cloudOnly,
         cloudMedia: media,
+        isVideo: media.isVideo,
       ),
     );
   }

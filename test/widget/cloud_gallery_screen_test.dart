@@ -82,7 +82,18 @@ class _ListGateway implements CloudMediaGateway {
 
 class _NoopPhotoSaver implements PhotoSaver {
   @override
-  Future<void> saveImage(Uint8List bytes, {required String fileName}) async {}
+  Future<void> saveImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? mimeType,
+  }) async {}
+
+  @override
+  Future<void> saveVideo(
+    Uint8List bytes, {
+    required String fileName,
+    String? mimeType,
+  }) async {}
 }
 
 void main() {

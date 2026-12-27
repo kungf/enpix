@@ -53,6 +53,46 @@ void main() {
         isNull,
       );
     });
+
+    test('uses the trailing thumbs segment even when the prefix has thumbs',
+        () {
+      final key = CloudMediaKey.parse(
+        'enpix/thumbs/dev/thumbs/20260307/abc_thumb.enc',
+      );
+
+      expect(key, isNotNull);
+      expect(key!.deviceId, 'dev');
+      expect(key.fileId, 'abc');
+      expect(
+        CloudMedia.originalKeyFor(
+          'enpix/thumbs/dev/thumbs/20260307/abc_thumb.enc',
+        ),
+        'enpix/thumbs/dev/files/20260307/abc.enc',
+      );
+    });
+
+    test('rejects dot segments, empty segments, and foreign roots', () {
+      expect(
+        CloudMediaKey.parse('enpix/dev/../thumbs/20260307/abc_thumb.enc'),
+        isNull,
+      );
+      expect(
+        CloudMediaKey.parse('enpix//dev/thumbs/20260307/abc_thumb.enc'),
+        isNull,
+      );
+      expect(
+        CloudMediaKey.parse('other/dev/thumbs/20260307/abc_thumb.enc'),
+        isNull,
+      );
+      expect(
+        CloudMedia.originalKeyFor('enpix/dev/../thumbs/20260307/abc_thumb.enc'),
+        isNull,
+      );
+      expect(
+        CloudMedia.previewKeyFor('enpix/dev/../thumbs/20260307/abc_thumb.enc'),
+        isNull,
+      );
+    });
   });
 
   group('CloudMedia', () {
@@ -167,6 +207,48 @@ void main() {
         lastAccessedAtMs: 0,
       );
       expect(CloudMedia.fromRecord(mismatched), isNull);
+    });
+
+    test('carries video and mime metadata from a cached record', () {
+      const record = ThumbnailRecord(
+        fileId: 'vid',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/vid_thumb.enc',
+        mimeType: 'video/quicktime',
+        isVideo: true,
+        thumbnailSize: 4,
+        cachedAtMs: 0,
+        lastAccessedAtMs: 0,
+      );
+
+      final media = CloudMedia.fromRecord(record)!;
+
+      expect(media.isVideo, isTrue);
+      expect(media.mimeType, 'video/quicktime');
+    });
+
+    test('derives the preview key from a thumbnail key', () {
+      expect(
+        CloudMedia.previewKeyFor(
+          'enpix/team/dev/thumbs/20260307/abc_thumb.enc',
+        ),
+        'enpix/team/dev/previews/20260307/abc_preview.enc',
+      );
+      expect(
+        CloudMedia.previewKeyFor('enpix/dev/files/20260307/abc.enc'),
+        isNull,
+      );
+    });
+
+    test('exposes previewKey for a media item', () {
+      final media = CloudMedia.fromObject(
+        const S3Object(
+          key: 'enpix/dev/thumbs/20260307/abc_thumb.enc',
+          size: 1234,
+          lastModified: '2026-03-07T00:00:00Z',
+        ),
+      )!;
+
+      expect(media.previewKey, 'enpix/dev/previews/20260307/abc_preview.enc');
     });
   });
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/foundation.dart';
@@ -74,6 +76,8 @@ class _RootGateState extends ConsumerState<RootGate> {
       isBusy: () => ref.read(backupManagerProvider).isRunning,
     );
     _sessionLock.attach(WidgetsBinding.instance);
+    // Sweep any plaintext temp media left by a crash or force-kill.
+    unawaited(ref.read(decryptedMediaTempStoreProvider).purgeAll());
     _load();
   }
 

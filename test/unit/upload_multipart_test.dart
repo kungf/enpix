@@ -24,6 +24,7 @@ void main() {
       '<UploadId>uid-9</UploadId></InitiateMultipartUploadResult>';
 
   const xmlHeaders = {'content-type': 'application/xml'};
+  final thumb = Uint8List.fromList([0xFF, 0xD8, 0xFF, 1]);
 
   late FakeS3Adapter adapter;
   late UploadService uploader;
@@ -53,6 +54,8 @@ void main() {
       mimeType: 'video/quicktime',
       createdAt: DateTime(2026, 1, 1),
       masterKey: CryptoService().generateMasterKey(),
+      thumbnailBytes: thumb,
+      isVideo: true,
     );
   }
 
@@ -82,6 +85,7 @@ void main() {
           headers: xmlHeaders,
         ),
       );
+      adapter.queueResponse(const ScriptedResponse(200)); // thumbnail PUT
 
       final result = await runUpload(bigPlaintext);
 
@@ -89,9 +93,9 @@ void main() {
       expect(result.remoteExists, false);
       expect(result.size, 8 * mb + 41); // encrypted length
 
-      // Sequence: HEAD, initiate POST, part PUTs, complete POST.
-      expect(adapter.requests.length, 5);
-      final [head, init, part1, part2, complete] = adapter.requests;
+      // Sequence: HEAD, initiate POST, part PUTs, complete POST, thumbnail.
+      expect(adapter.requests.length, 6);
+      final [head, init, part1, part2, complete, thumbPut] = adapter.requests;
       expect(head.method, 'HEAD');
 
       expect(init.method, 'POST');
@@ -101,6 +105,7 @@ void main() {
       expect(init.headers['x-amz-meta-hash'], isNotNull);
       expect(init.headers['x-amz-meta-dek'], isNotNull);
       expect(init.headers['x-amz-meta-nonce'], isNotNull);
+      expect(init.headers['Content-Type'], 'application/octet-stream');
 
       expect(part1.method, 'PUT');
       expect(
@@ -120,22 +125,26 @@ void main() {
         utf8.decode(complete.body),
         contains('<PartNumber>2</PartNumber>'),
       );
+      expect(thumbPut.method, 'PUT');
+      expect(thumbPut.uri.path, endsWith('_thumb.enc'));
     });
 
     test('file at exactly the threshold uses single PUT', () async {
       adapter.queueResponse(const ScriptedResponse(404)); // HEAD
       adapter.queueResponse(const ScriptedResponse(200)); // single PUT
+      adapter.queueResponse(const ScriptedResponse(200)); // thumbnail PUT
 
       final result = await runUpload(boundaryPlaintext);
 
       expect(result.success, true);
-      expect(adapter.requests.length, 2);
+      expect(adapter.requests.length, 3);
       final put = adapter.requests[1];
       expect(put.method, 'PUT');
       expect(put.uri.queryParameters, isEmpty);
       expect(put.body.length, 8 * mb);
       // Metadata still present on the plain PUT path.
       expect(put.headers['x-amz-meta-filename'], 'big.mov');
+      expect(adapter.requests[2].uri.path, endsWith('_thumb.enc'));
     });
 
     test('retries a failed part instead of the whole file', () async {
@@ -157,12 +166,18 @@ void main() {
           headers: xmlHeaders,
         ),
       );
+      adapter.queueResponse(const ScriptedResponse(200)); // thumbnail PUT
 
       final result = await runUpload(bigPlaintext);
 
       expect(result.success, true);
-      final partPuts =
-          adapter.requests.where((r) => r.method == 'PUT').toList();
+      final partPuts = adapter.requests
+          .where(
+            (r) =>
+                r.method == 'PUT' &&
+                r.uri.queryParameters.containsKey('partNumber'),
+          )
+          .toList();
       expect(partPuts.length, 3); // part 1 ×2 + part 2 ×1
       expect(partPuts[0].uri.queryParameters['partNumber'], '1');
       expect(partPuts[1].uri.queryParameters['partNumber'], '1');
@@ -209,6 +224,8 @@ void main() {
           mimeType: 'video/quicktime',
           createdAt: DateTime(2026, 1, 1),
           masterKey: CryptoService().generateMasterKey(),
+          thumbnailBytes: thumb,
+          isVideo: true,
           isCancelled: () => adapter.requests.any((r) => r.method == 'POST'),
         ),
         throwsA(isA<UploadCancelledException>()),

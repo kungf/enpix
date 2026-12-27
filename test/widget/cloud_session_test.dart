@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,8 @@ import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/cloud/cloud_media_repository.dart';
 import 'package:enpix/services/cloud/cloud_providers.dart';
 import 'package:enpix/services/cloud/photo_saver.dart';
+import 'package:enpix/services/providers.dart';
+import 'package:enpix/services/session/decrypted_media_temp_store.dart';
 import 'package:enpix/services/storage/s3_config_service.dart';
 import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
 
@@ -41,9 +44,32 @@ class _Gateway implements CloudMediaGateway {
       const CloudDeleteReport(deleted: 0, failures: []);
 }
 
+class _RecordingTempStore extends DecryptedMediaTempStore {
+  _RecordingTempStore() : super(rootProvider: () async => Directory.systemTemp);
+
+  int purgeCalls = 0;
+
+  @override
+  Future<int> purgeAll() async {
+    purgeCalls++;
+    return 0;
+  }
+}
+
 class _NoopSaver implements PhotoSaver {
   @override
-  Future<void> saveImage(Uint8List bytes, {required String fileName}) async {}
+  Future<void> saveImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? mimeType,
+  }) async {}
+
+  @override
+  Future<void> saveVideo(
+    Uint8List bytes, {
+    required String fileName,
+    String? mimeType,
+  }) async {}
 }
 
 void main() {
@@ -56,10 +82,12 @@ void main() {
       now: () => DateTime(2026, 3, 10),
     );
     final loader = ThumbnailLoader<String>();
+    final tempStore = _RecordingTempStore();
     final container = ProviderContainer(
       overrides: [
         cloudGalleryControllerProvider.overrideWith((_) => controller),
         cloudThumbnailLoaderProvider.overrideWithValue(loader),
+        decryptedMediaTempStoreProvider.overrideWithValue(tempStore),
       ],
     );
     addTearDown(container.dispose);
@@ -98,6 +126,7 @@ void main() {
     expect(controller.state.hasError, isTrue);
     expect(controller.state.errorMessage, kCloudSessionLockedMessage);
     expect(controller.state.allDays, isEmpty);
+    expect(tempStore.purgeCalls, 1);
 
     await loader.load('k', () async {
       fetches++;

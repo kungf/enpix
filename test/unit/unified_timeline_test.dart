@@ -35,6 +35,30 @@ void main() {
   final now = DateTime(2026, 3, 10, 12);
 
   group('buildUnifiedTimeline', () {
+    test('carries cloud-only video flags into timeline items', () {
+      final cloud = CloudMedia(
+        fileId: 'vid',
+        thumbnailKey: 'enpix/dev/thumbs/20260307/vid_thumb.enc',
+        originalKey: 'enpix/dev/files/20260307/vid.enc',
+        deviceId: 'dev',
+        createdAt: DateTime(2026, 3, 7),
+        thumbnailSize: 100,
+        mimeType: 'video/quicktime',
+        isVideo: true,
+      );
+
+      final sections = buildUnifiedTimeline(
+        localPhotos: const [],
+        localAssetIds: const {},
+        uploadedAssetIds: const {},
+        cloudMedia: [cloud],
+        now: now,
+      );
+
+      expect(sections.single.items.single.isVideo, isTrue);
+      expect(sections.single.items.single.status, TimelineItemStatus.cloudOnly);
+    });
+
     test('merges local and cloud photos into one timeline, newest first', () {
       final sections = buildUnifiedTimeline(
         localPhotos: [
@@ -310,6 +334,44 @@ void main() {
         'b': 'tracked-b',
         'c': 'tracked-c',
       });
+    });
+  });
+
+  group('filterCloudMediaForTimeline', () {
+    final photo = _cloud('photo', createdAt: DateTime(2026, 3, 9));
+    final video = CloudMedia(
+      fileId: 'video',
+      thumbnailKey: 'enpix/dev/thumbs/20260309/video_thumb.enc',
+      originalKey: 'enpix/dev/files/20260309/video.enc',
+      deviceId: 'dev',
+      createdAt: DateTime(2026, 3, 9),
+      thumbnailSize: 100,
+      isVideo: true,
+      mimeType: 'video/quicktime',
+    );
+
+    test('all keeps photos and cloud videos', () {
+      expect(
+        filterCloudMediaForTimeline([photo, video], TimelineTypeFilter.all)
+            .map((m) => m.fileId),
+        ['photo', 'video'],
+      );
+    });
+
+    test('photos excludes cloud-only videos', () {
+      expect(
+        filterCloudMediaForTimeline([photo, video], TimelineTypeFilter.photos)
+            .map((m) => m.fileId),
+        ['photo'],
+      );
+    });
+
+    test('videos includes cloud-only videos instead of dropping cloud', () {
+      expect(
+        filterCloudMediaForTimeline([photo, video], TimelineTypeFilter.videos)
+            .map((m) => m.fileId),
+        ['video'],
+      );
     });
   });
 }

@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_image_viewer.dart';
+import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_video_viewer.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_progress.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
+import 'package:enpix/services/cloud/cloud_media_repository.dart';
 import 'package:enpix/services/cloud/cloud_providers.dart';
 import 'package:enpix/services/providers.dart';
 
@@ -45,15 +48,46 @@ Future<void> openCloudMediaViewer({
   }
 
   try {
-    final content =
-        await ref.read(cloudMediaRepositoryProvider).fetchOriginal(media);
-    closeDialog();
-    if (!context.mounted) return;
-    await navigator.push(
-      MaterialPageRoute<void>(
-        builder: (_) => CloudImageViewer(data: content.bytes),
-      ),
-    );
+    CloudMediaContent? content =
+        await ref.read(cloudMediaRepositoryProvider).fetchViewerContent(media);
+    if (!content.isVideo) {
+      closeDialog();
+      if (!context.mounted) return;
+      await navigator.push(
+        MaterialPageRoute<void>(
+          builder: (_) => CloudImageViewer(data: content!.bytes),
+        ),
+      );
+      return;
+    }
+
+    final tempStore = ref.read(decryptedMediaTempStoreProvider);
+    File? tempFile;
+    try {
+      final fileName = content.fileName;
+      final written = await tempStore.write(
+        content.bytes,
+        fileName: fileName,
+        mimeType: content.mimeType,
+        isVideo: true,
+      );
+      tempFile = written;
+      // Drop the full decrypted buffer before playback starts.
+      content = null;
+      closeDialog();
+      if (!context.mounted) return;
+      await navigator.push(
+        MaterialPageRoute<void>(
+          builder: (_) => CloudVideoViewer(
+            file: written,
+            fileName: fileName,
+          ),
+        ),
+      );
+    } finally {
+      final file = tempFile;
+      if (file != null) await tempStore.delete(file);
+    }
   } on Exception catch (e) {
     closeDialog();
     if (context.mounted && messenger.mounted) {

@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logging/logging.dart';
 
 import 'package:enpix/core/theme/context_ext.dart';
-import 'package:enpix/presentation/shared/utils/format_bytes.dart';
+import 'package:enpix/core/utils/format_bytes.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_list_tile.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_section.dart';
 import 'package:enpix/services/providers.dart';

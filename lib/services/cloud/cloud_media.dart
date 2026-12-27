@@ -1,11 +1,8 @@
 import 'package:enpix/services/cache/thumbnail_record.dart';
+import 'package:enpix/services/storage/s3_key_layout.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 
-/// Segment names in the S3 key layout.
-const String kThumbnailsSegment = 'thumbs';
-const String kOriginalsSegment = 'files';
-const String kThumbnailSuffix = '_thumb.enc';
-const String kEncryptedSuffix = '.enc';
+export 'package:enpix/services/storage/s3_key_layout.dart';
 
 /// Parsed identity of a backed-up object, recovered from its S3 key.
 ///
@@ -27,9 +24,13 @@ class CloudMediaKey {
   static CloudMediaKey? parse(String key) {
     if (!key.endsWith(kThumbnailSuffix)) return null;
     final parts = key.split('/');
-    final thumbsIndex = parts.indexOf(kThumbnailsSegment);
-    // Need a device segment before "thumbs" and a date + file after it.
-    if (thumbsIndex < 1 || thumbsIndex + 2 != parts.length - 1) return null;
+    if (parts.length < 4 || parts.first != kEnpixRoot) return null;
+    if (!parts.every(_isSafeSegment)) return null;
+
+    // The thumbnail kind segment sits right before date/file, so prefixes
+    // that happen to contain a "thumbs" segment cannot confuse the parse.
+    final thumbsIndex = parts.length - 3;
+    if (parts[thumbsIndex] != kThumbnailsSegment) return null;
 
     final fileName = parts.last;
     final fileId =
@@ -60,6 +61,15 @@ class CloudMediaKey {
     if (date.month != month || date.day != day) return null;
     return date;
   }
+
+  /// Rejects empty, dot, backslash, and control-character path segments.
+  static bool _isSafeSegment(String segment) {
+    if (segment.isEmpty || segment == '.' || segment == '..') return false;
+    for (final unit in segment.codeUnits) {
+      if (unit == 0x5C || unit < 0x20 || unit == 0x7F) return false;
+    }
+    return true;
+  }
 }
 
 /// A backed-up photo as seen from the cloud: its encrypted thumbnail plus
@@ -73,6 +83,8 @@ class CloudMedia {
     required this.createdAt,
     required this.thumbnailSize,
     this.uploadedAt,
+    this.isVideo = false,
+    this.mimeType,
   });
 
   final String fileId;
@@ -84,9 +96,27 @@ class CloudMedia {
   final String deviceId;
   final DateTime createdAt;
   final int thumbnailSize;
+  final bool isVideo;
+  final String? mimeType;
 
   /// Upload time from the S3 listing (`LastModified`), when available.
   final DateTime? uploadedAt;
+
+  /// Encrypted JPEG viewing preview key, or null when the key layout does
+  /// not carry one.
+  String? get previewKey => previewKeyFor(thumbnailKey);
+
+  CloudMedia copyWith({bool? isVideo, String? mimeType}) => CloudMedia(
+        fileId: fileId,
+        thumbnailKey: thumbnailKey,
+        originalKey: originalKey,
+        deviceId: deviceId,
+        createdAt: createdAt,
+        thumbnailSize: thumbnailSize,
+        uploadedAt: uploadedAt,
+        isVideo: isVideo ?? this.isVideo,
+        mimeType: mimeType ?? this.mimeType,
+      );
 
   /// `YYYY-MM-DD`, used to group items by day.
   String get dateKey => formatDateKey(createdAt);
@@ -134,20 +164,36 @@ class CloudMedia {
       uploadedAt: uploadedAtMs != null
           ? DateTime.fromMillisecondsSinceEpoch(uploadedAtMs)
           : null,
+      isVideo:
+          record.isVideo || (record.mimeType?.startsWith('video/') ?? false),
+      mimeType: record.mimeType,
     );
   }
 
   /// Derives the original object key from a thumbnail key.
   static String? originalKeyFor(String thumbnailKey) {
-    const thumbMarker = '/$kThumbnailsSegment/';
-    final markerIndex = thumbnailKey.indexOf(thumbMarker);
-    if (markerIndex < 0) return null;
-    if (!thumbnailKey.endsWith(kThumbnailSuffix)) return null;
-    final prefix = thumbnailKey.substring(0, markerIndex);
-    final tail = thumbnailKey.substring(markerIndex + thumbMarker.length);
-    final withoutSuffix =
-        tail.substring(0, tail.length - kThumbnailSuffix.length);
-    return '$prefix/$kOriginalsSegment/$withoutSuffix$kEncryptedSuffix';
+    final derived =
+        _deriveKey(thumbnailKey, kOriginalsSegment, kEncryptedSuffix);
+    return derived;
+  }
+
+  /// Derives the encrypted JPEG preview key from a thumbnail key.
+  static String? previewKeyFor(String thumbnailKey) {
+    return _deriveKey(thumbnailKey, kPreviewsSegment, kPreviewSuffix);
+  }
+
+  static String? _deriveKey(
+    String thumbnailKey,
+    String kindSegment,
+    String suffix,
+  ) {
+    final parsed = CloudMediaKey.parse(thumbnailKey);
+    if (parsed == null) return null;
+    final parts = thumbnailKey.split('/');
+    final thumbsIndex = parts.length - 3;
+    final base = parts.sublist(0, thumbsIndex).join('/');
+    final date = parts[thumbsIndex + 1];
+    return '$base/$kindSegment/$date/${parsed.fileId}$suffix';
   }
 
   @override

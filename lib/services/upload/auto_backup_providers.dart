@@ -36,8 +36,7 @@ final autoBackupSchedulerProvider =
     startBackup: () async {
       final manager = ref.read(backupManagerProvider.notifier);
       try {
-        // Automatic runs must not upload diagnostic reports automatically.
-        await manager.startFull(uploadErrorReport: false);
+        await manager.startFull();
       } catch (_) {
         manager.stop();
         manager.reset();

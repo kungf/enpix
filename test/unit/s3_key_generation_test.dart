@@ -67,6 +67,34 @@ void main() {
     });
   });
 
+  group('S3Service.generatePreviewKey', () {
+    test('uses enpix/{prefix}/{deviceId}/previews/... format', () {
+      final key = S3Service.generatePreviewKey(
+        'family',
+        fileId,
+        createdAt,
+        deviceId: deviceId,
+      );
+      expect(
+        key,
+        'enpix/family/$deviceId/previews/20260727/${fileId}_preview.enc',
+      );
+    });
+
+    test('omits prefix when empty', () {
+      final key = S3Service.generatePreviewKey(
+        '',
+        fileId,
+        createdAt,
+        deviceId: deviceId,
+      );
+      expect(
+        key,
+        'enpix/$deviceId/previews/20260727/${fileId}_preview.enc',
+      );
+    });
+  });
+
   group('S3Service.generateDebugKey', () {
     test('uses enpix/{prefix}/{deviceId}/debug/... format', () {
       final key = S3Service.generateDebugKey(

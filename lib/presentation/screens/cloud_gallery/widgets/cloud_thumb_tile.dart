@@ -85,6 +85,7 @@ class _CloudThumbTileState extends ConsumerState<CloudThumbTile> {
         fit: StackFit.expand,
         children: [
           _buildImage(context),
+          if (widget.media.isVideo) _buildVideoBadge(),
           if (widget.isSelectionMode)
             _buildSelectionOverlay(context)
           else
@@ -109,6 +110,29 @@ class _CloudThumbTileState extends ConsumerState<CloudThumbTile> {
                     size: 32,
                   ),
                 ),
+    );
+  }
+
+  Widget _buildVideoBadge() {
+    return Positioned(
+      left: AppSpacing.xs,
+      bottom: AppSpacing.xs,
+      child: Semantics(
+        label: '视频',
+        child: Container(
+          width: 22,
+          height: 22,
+          decoration: const BoxDecoration(
+            color: Colors.black54,
+            shape: BoxShape.circle,
+          ),
+          child: const Icon(
+            Icons.play_arrow_rounded,
+            size: 16,
+            color: Colors.white,
+          ),
+        ),
+      ),
     );
   }
 

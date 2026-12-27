@@ -13,6 +13,8 @@ import 'upload/upload_tracker.dart';
 import 'cache/file_thumbnail_store.dart';
 import 'cache/thumbnail_store.dart';
 import 'ttl/ttl_engine.dart';
+import 'session/decrypted_media_temp_store.dart';
+import 'upload/asset_thumbnail_provider.dart';
 import 'upload/upload_service.dart';
 import 'upload/backup_manager.dart';
 import 'upload/backup_task.dart';
@@ -60,6 +62,12 @@ final ttlEngineProvider = Provider<TtlEngine>((ref) {
   return TtlEngine(ref.watch(uploadTrackerProvider));
 });
 
+/// Manages decrypted temp files written for video playback and saving.
+final decryptedMediaTempStoreProvider =
+    Provider<DecryptedMediaTempStore>((ref) {
+  return DecryptedMediaTempStore();
+});
+
 /// Enforces the WiFi-only upload setting. [wifiOnly] is read via ref.read
 /// at check time so toggling the setting mid-backup takes effect on the
 /// next batch without rebuilding the manager.
@@ -68,6 +76,12 @@ final networkGuardProvider = Provider<NetworkGuard>((ref) {
     probe: ConnectivityPlusProbe(),
     wifiOnly: () => ref.read(uploadSettingsProvider).wifiOnly,
   );
+});
+
+/// Generates JPEG thumbnails/previews via the platform photo library
+/// (supports HEIC, RAW, and video posters).
+final assetThumbnailProvider = Provider<AssetThumbnailProvider>((ref) {
+  return const PhotoManagerThumbnailProvider();
 });
 
 final backupManagerProvider =
@@ -84,6 +98,7 @@ final backupManagerProvider =
     ref.watch(deviceServiceProvider),
     ref.watch(networkGuardProvider),
     readSettings: () => ref.read(uploadSettingsProvider),
+    thumbnailProvider: ref.watch(assetThumbnailProvider),
   );
 });
 

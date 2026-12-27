@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:enpix/presentation/screens/cloud_gallery/cloud_gallery_controller.dart';
@@ -19,7 +21,9 @@ final cloudMediaRepositoryProvider = Provider<CloudMediaRepository>((ref) {
 });
 
 /// Writes decrypted photos into the system library.
-final photoSaverProvider = Provider<PhotoSaver>((ref) => const GalPhotoSaver());
+final photoSaverProvider = Provider<PhotoSaver>((ref) {
+  return GalPhotoSaver(tempStore: ref.watch(decryptedMediaTempStoreProvider));
+});
 
 /// Cloud gallery state — listings, selection, delete, save-to-album.
 final cloudGalleryControllerProvider =
@@ -46,6 +50,7 @@ void clearCloudSession(WidgetRef ref, {String message = ''}) {
   ref
       .read(cloudGalleryControllerProvider.notifier)
       .clearSessionData(message: message);
+  unawaited(ref.read(decryptedMediaTempStoreProvider).purgeAll());
 }
 
 /// Clears the cloud session only when the gallery still holds state, so a

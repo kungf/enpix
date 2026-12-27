@@ -94,13 +94,33 @@ class _ThrowingGateway extends _FakeGateway {
 
 class _FakePhotoSaver implements PhotoSaver {
   final List<String> savedNames = <String>[];
+  final List<String> savedVideos = <String>[];
+  final List<String?> savedImageMimes = <String?>[];
+  final List<String?> savedVideoMimes = <String?>[];
   Object? error;
 
   @override
-  Future<void> saveImage(Uint8List bytes, {required String fileName}) async {
+  Future<void> saveImage(
+    Uint8List bytes, {
+    required String fileName,
+    String? mimeType,
+  }) async {
     final failure = error;
     if (failure != null) throw failure;
     savedNames.add(fileName);
+    savedImageMimes.add(mimeType);
+  }
+
+  @override
+  Future<void> saveVideo(
+    Uint8List bytes, {
+    required String fileName,
+    String? mimeType,
+  }) async {
+    final failure = error;
+    if (failure != null) throw failure;
+    savedVideos.add(fileName);
+    savedVideoMimes.add(mimeType);
   }
 }
 
@@ -274,6 +294,31 @@ void main() {
       expect(report!.saved, 1);
       expect(report.hasFailures, isFalse);
       expect(saver.savedNames, ['IMG_0001.jpg']);
+      expect(saver.savedImageMimes, [null]);
+    });
+
+    test('saves cloud videos through the video saver with mime type', () async {
+      final media = _media('v');
+      final gateway = _FakeGateway([media])
+        ..contents['v'] = CloudMediaContent(
+          bytes: Uint8List.fromList([1, 2, 3]),
+          fileName: 'clip.MOV',
+          hashVerified: true,
+          mimeType: 'video/quicktime',
+          isVideo: true,
+        );
+      final saver = _FakePhotoSaver();
+      final controller = _controller(gateway, saver: saver);
+      addTearDown(controller.dispose);
+      await controller.load();
+      controller.toggleSelection(media.thumbnailKey);
+
+      final report = await controller.downloadSelected();
+
+      expect(report!.saved, 1);
+      expect(saver.savedVideos, ['clip.MOV']);
+      expect(saver.savedVideoMimes, ['video/quicktime']);
+      expect(saver.savedNames, isEmpty);
     });
 
     test('counts per-item failures and continues', () async {

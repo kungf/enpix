@@ -15,6 +15,7 @@ class ThumbnailRecord {
     this.assetId,
     this.fileName,
     this.mimeType,
+    this.isVideo = false,
     this.createdAtMs,
     this.uploadedAtMs,
     this.originalSize,
@@ -28,6 +29,7 @@ class ThumbnailRecord {
   final String? assetId;
   final String? fileName;
   final String? mimeType;
+  final bool isVideo;
 
   /// Capture time in epoch milliseconds.
   final int? createdAtMs;
@@ -57,6 +59,7 @@ class ThumbnailRecord {
     required DateTime? uploadedAt,
     required int? originalSize,
     required Uint8List? thumbData,
+    bool isVideo = false,
   }) {
     if (fileHash == null ||
         createdAt == null ||
@@ -69,7 +72,8 @@ class ThumbnailRecord {
       thumbnailKey: thumbnailKey,
       assetId: assetId,
       fileName: fileName,
-      mimeType: mimeType ?? 'image/jpeg',
+      mimeType: mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg'),
+      isVideo: isVideo,
       createdAtMs: createdAt.millisecondsSinceEpoch,
       uploadedAtMs: uploadedAt.millisecondsSinceEpoch,
       originalSize: originalSize,
@@ -85,6 +89,7 @@ class ThumbnailRecord {
     String? assetId,
     String? fileName,
     String? mimeType,
+    bool? isVideo,
     int? createdAtMs,
     int? uploadedAtMs,
     int? originalSize,
@@ -98,6 +103,7 @@ class ThumbnailRecord {
       assetId: assetId ?? this.assetId,
       fileName: fileName ?? this.fileName,
       mimeType: mimeType ?? this.mimeType,
+      isVideo: isVideo ?? this.isVideo,
       createdAtMs: createdAtMs ?? this.createdAtMs,
       uploadedAtMs: uploadedAtMs ?? this.uploadedAtMs,
       originalSize: originalSize ?? this.originalSize,
@@ -119,6 +125,7 @@ class ThumbnailRecord {
       assetId: assetId ?? incoming.assetId,
       fileName: fileName ?? incoming.fileName,
       mimeType: mimeType ?? incoming.mimeType,
+      isVideo: isVideo || incoming.isVideo,
       createdAtMs: _preferPrecise(createdAtMs, incoming.createdAtMs),
       uploadedAtMs: uploadedAtMs ?? incoming.uploadedAtMs,
       originalSize: originalSize ?? incoming.originalSize,
@@ -134,6 +141,7 @@ class ThumbnailRecord {
         if (assetId != null) 'assetId': assetId,
         if (fileName != null) 'fileName': fileName,
         if (mimeType != null) 'mimeType': mimeType,
+        if (isVideo) 'isVideo': true,
         if (createdAtMs != null) 'createdAtMs': createdAtMs,
         if (uploadedAtMs != null) 'uploadedAtMs': uploadedAtMs,
         if (originalSize != null) 'originalSize': originalSize,
@@ -163,6 +171,8 @@ class ThumbnailRecord {
       assetId: _string(json['assetId']),
       fileName: _string(json['fileName']),
       mimeType: _string(json['mimeType']),
+      isVideo: json['isVideo'] == true ||
+          (_string(json['mimeType'])?.startsWith('video/') ?? false),
       createdAtMs: _int(json['createdAtMs']),
       uploadedAtMs: _int(json['uploadedAtMs']),
       originalSize: _int(json['originalSize']),

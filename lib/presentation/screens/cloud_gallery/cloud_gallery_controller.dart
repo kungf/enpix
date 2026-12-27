@@ -374,10 +374,20 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
       );
       try {
         final content = await _repository.fetchOriginal(media);
-        await _photoSaver.saveImage(
-          content.bytes,
-          fileName: _saveName(media, content),
-        );
+        final name = _saveName(media, content);
+        if (content.isVideo) {
+          await _photoSaver.saveVideo(
+            content.bytes,
+            fileName: name,
+            mimeType: content.mimeType,
+          );
+        } else {
+          await _photoSaver.saveImage(
+            content.bytes,
+            fileName: name,
+            mimeType: content.mimeType,
+          );
+        }
         saved++;
       } on Exception catch (e) {
         failures.add('${media.fileId}: $e');

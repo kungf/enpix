@@ -6,6 +6,7 @@ import '../crypto/crypto_service.dart';
 import '../storage/s3_service.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/utils/retry.dart';
+import 'media_formats.dart';
 
 /// Total attempts for a single S3 PUT: 1 initial + 3 retries,
 /// backing off 1s / 2s / 4s (±25% jitter) between attempts.
@@ -19,6 +20,9 @@ const int kMultipartPartSize = 8 * 1024 * 1024;
 /// Encrypted files larger than this use multipart upload; anything smaller
 /// is a single PUT (a one-part multipart would only add overhead).
 const int kMultipartThreshold = kMultipartPartSize;
+
+/// Header key returned by [S3Service.headObject] for the wrapped file DEK.
+const String _remoteMetaDek = 'x-amz-meta-dek';
 
 /// Generates a JPEG thumbnail bounded by the configured max dimensions,
 /// preserving the source aspect ratio.
@@ -65,11 +69,11 @@ class UploadService {
   UploadService(this._crypto, this._s3);
 
   /// Full upload pipeline: encrypt → upload to S3 with metadata.
-  /// Also generates, encrypts, and uploads a thumbnail.
+  /// Also generates, encrypts, and uploads a thumbnail and optional preview.
   /// Returns [UploadResult] with the decrypted thumbnail JPEG for local caching.
   ///
-  /// Uses content hash as the S3 fileId so the key is predictable — a HEAD
-  /// check before encryption skips files that already exist on the remote.
+  /// The original key is content-addressed, so an existing object's missing
+  /// thumbnail/preview is repaired instead of skipped.
   ///
   /// [plaintext] is the raw photo bytes — callers must read the file before
   /// calling this method to avoid TOCTOU races on temporary photo-library paths.
@@ -82,6 +86,9 @@ class UploadService {
     required String mimeType,
     required DateTime createdAt,
     required Uint8List masterKey,
+    Uint8List? thumbnailBytes,
+    Uint8List? previewBytes,
+    bool isVideo = false,
     bool Function() isCancelled = _neverCancelled,
   }) async {
     _log.info('Uploading: $fileName (${plaintext.length} bytes)');
@@ -89,137 +96,157 @@ class UploadService {
     // 1. Hash original → use as fileId (content-addressable key).
     final hash = await _crypto.hash(plaintext);
     final hashHex = CryptoService.b64Encode(hash);
-    final fileId = hashHex;
+    final key = _s3.makeKey(hashHex, createdAt);
+    final thumbKey = _s3.makeThumbKey(hashHex, createdAt);
+    final previewKey = _s3.makePreviewKey(hashHex, createdAt);
+    final preview =
+        previewBytes != null && previewBytes.isNotEmpty ? previewBytes : null;
+    final needsPreview = requiresJpegPreview(
+      plaintext,
+      mimeType: mimeType,
+      fileName: fileName,
+      isVideo: isVideo,
+    );
 
-    // 2. Build S3 key and check remote existence.
-    final key = _s3.makeKey(fileId, createdAt);
+    // 2. Check remote existence.
+    var remoteExists = false;
     try {
-      if (await _s3.objectExists(key)) {
-        _log.info('Remote exists, skipped: $key');
-        return UploadResult.remoteExists(key, hashHex);
-      }
+      remoteExists = await _s3.objectExists(key);
     } on Exception catch (e) {
-      // HEAD failed for a reason other than 404/403 — non-fatal, just upload.
       _log.warning('Remote check failed (non-fatal, will upload): $e');
     }
-
     if (isCancelled()) throw const UploadCancelledException();
 
-    // 3. Generate DEK + nonce
-    final dek = _crypto.generateDek();
-    final nonce = _crypto.generateNonce();
-
-    // 4. Encrypt file
-    final encrypted = await _crypto.encrypt(plaintext, dek, nonce);
-
-    if (isCancelled()) throw const UploadCancelledException();
-
-    // 5. Generate thumbnail (bounded box, aspect ratio preserved)
-    Uint8List? thumbJpeg;
-    try {
-      thumbJpeg = buildThumbnailJpeg(plaintext);
-      if (thumbJpeg != null) {
-        _log.fine('Thumbnail generated: ${thumbJpeg.length} bytes');
+    if (remoteExists) {
+      _log.info('Remote exists, checking derived objects: $key');
+      var meta = const <String, String>{};
+      try {
+        meta = await _s3.headObject(key);
+      } on Exception catch (e) {
+        _log.warning('HEAD existing object failed ($key): $e');
       }
-    } on Exception catch (e) {
-      _log.warning('Thumbnail generation failed (non-fatal): $e');
+      return _repairExisting(
+        key: key,
+        hashHex: hashHex,
+        thumbKey: thumbKey,
+        previewKey: previewKey,
+        remoteMeta: meta,
+        plaintext: plaintext,
+        thumbnailBytes: thumbnailBytes,
+        preview: preview,
+        needsPreview: needsPreview,
+        mimeType: mimeType,
+        isVideo: isVideo,
+        masterKey: masterKey,
+        fileName: fileName,
+        isCancelled: isCancelled,
+      );
     }
 
+    return _uploadFresh(
+      key: key,
+      thumbKey: thumbKey,
+      previewKey: previewKey,
+      hashHex: hashHex,
+      plaintext: plaintext,
+      thumbnailBytes: thumbnailBytes,
+      preview: preview,
+      needsPreview: needsPreview,
+      mimeType: mimeType,
+      isVideo: isVideo,
+      masterKey: masterKey,
+      fileName: fileName,
+      isCancelled: isCancelled,
+    );
+  }
+
+  Future<UploadResult> _uploadFresh({
+    required String key,
+    required String thumbKey,
+    required String previewKey,
+    required String hashHex,
+    required Uint8List plaintext,
+    required Uint8List? thumbnailBytes,
+    required Uint8List? preview,
+    required bool needsPreview,
+    required String mimeType,
+    required bool isVideo,
+    required Uint8List masterKey,
+    required String fileName,
+    required bool Function() isCancelled,
+  }) async {
+    final thumbJpeg = _prepareThumbnail(plaintext, thumbnailBytes, isVideo);
+    if (thumbJpeg == null) {
+      return UploadResult.error('无法生成缩略图，暂未上传: $fileName');
+    }
+    if (needsPreview && preview == null) {
+      return UploadResult.error('无法生成预览，暂未上传: $fileName');
+    }
     if (isCancelled()) throw const UploadCancelledException();
 
-    // 6. Wrap DEK with Master Key
+    final dek = _crypto.generateDek();
+    final nonce = _crypto.generateNonce();
+    final Uint8List encrypted;
     Uint8List wrappedDek;
+    Uint8List? encryptedPreview;
+    String? previewHashHex;
     try {
+      encrypted = await _crypto.encrypt(plaintext, dek, nonce);
+      if (isCancelled()) throw const UploadCancelledException();
       wrappedDek = await _crypto.wrapKey(dek, masterKey);
+      if (preview != null) {
+        previewHashHex = CryptoService.b64Encode(await _crypto.hash(preview));
+        final previewNonce = _crypto.generateNonce();
+        encryptedPreview = await _crypto.encrypt(preview, dek, previewNonce);
+      }
     } finally {
       _crypto.secureFree(dek);
     }
 
-    // 7. Build thumb key
-    final thumbKey = _s3.makeThumbKey(fileId, createdAt);
-
+    // Upload the preview before the original so haspreview is only written
+    // when the preview object actually exists.
+    if (encryptedPreview != null && previewHashHex != null) {
+      try {
+        await _putPreview(previewKey, encryptedPreview, previewHashHex);
+      } on Exception catch (e) {
+        _log.severe('Preview upload failed: $e');
+        return UploadResult.error('预览上传失败: $e');
+      }
+    }
     if (isCancelled()) throw const UploadCancelledException();
 
-    // 8. Upload original to S3 (retries transient network/server errors)
     try {
-      final metadata = {
-        'dek': CryptoService.b64Encode(wrappedDek),
-        'nonce': CryptoService.b64Encode(nonce),
-        'hash': hashHex,
-        'filename': fileName,
-      };
-      if (encrypted.length > kMultipartThreshold) {
-        await _uploadMultipart(
-          key,
-          encrypted,
-          metadata: metadata,
-          contentType: mimeType,
-          isCancelled: isCancelled,
-        );
-      } else {
-        _log.info('PUT to S3: $key (${encrypted.length} bytes)');
-        await withRetry(
-          () => _s3.putObject(
-            key,
-            encrypted,
-            metadata: metadata,
-            contentType: mimeType,
-          ),
-          isRetryable: S3Service.isRetryable,
-          maxAttempts: kUploadMaxAttempts,
-          onRetry: (attempt, error, delay) => _log.warning(
-            'PUT $key attempt $attempt failed, '
-            'retry in ${delay.inMilliseconds}ms: $error',
-          ),
-        );
-      }
+      await _putOriginal(
+        key: key,
+        encrypted: encrypted,
+        wrappedDek: wrappedDek,
+        nonce: nonce,
+        hashHex: hashHex,
+        fileName: fileName,
+        mimeType: mimeType,
+        isVideo: isVideo,
+        hasPreview: preview != null,
+        isCancelled: isCancelled,
+      );
     } on UploadCancelledException {
-      // Cancellation must reach BackupManager as itself — not be recorded
-      // as a failed file.
       rethrow;
-    } catch (e) {
+    } on Exception catch (e) {
       _log.severe('S3 upload failed: $e');
       return UploadResult.error('Upload failed: $e');
     }
-
     if (isCancelled()) throw const UploadCancelledException();
 
-    // 9. Encrypt and upload thumbnail to S3
-    if (thumbJpeg != null) {
-      try {
-        final thumbNonce = _crypto.generateNonce();
-        // Use a fresh DEK for thumbnail, wrapped with same Master Key
-        final thumbDek = _crypto.generateDek();
-        final encryptedThumb =
-            await _crypto.encrypt(thumbJpeg, thumbDek, thumbNonce);
-        final wrappedThumbDek = await _crypto.wrapKey(thumbDek, masterKey);
-        _crypto.secureFree(thumbDek);
-
-        _log.info(
-          'PUT thumb to S3: $thumbKey (${encryptedThumb.length} bytes)',
-        );
-        await withRetry(
-          () => _s3.putObject(
-            thumbKey,
-            encryptedThumb,
-            metadata: {
-              'dek': CryptoService.b64Encode(wrappedThumbDek),
-              'nonce': CryptoService.b64Encode(thumbNonce),
-            },
-            contentType: 'image/jpeg',
-          ),
-          isRetryable: S3Service.isRetryable,
-          maxAttempts: kUploadMaxAttempts,
-          onRetry: (attempt, error, delay) => _log.warning(
-            'PUT thumb $thumbKey attempt $attempt failed, '
-            'retry in ${delay.inMilliseconds}ms: $error',
-          ),
-        );
-      } catch (e) {
-        // Thumbnail upload failure is non-fatal
-        _log.warning('Thumbnail upload failed (non-fatal): $e');
-        thumbJpeg = null;
-      }
+    try {
+      await _putThumbnail(
+        thumbKey,
+        thumbJpeg,
+        mimeType: mimeType,
+        isVideo: isVideo,
+        masterKey: masterKey,
+      );
+    } on Exception catch (e) {
+      _log.severe('Thumbnail upload failed: $e');
+      return UploadResult.error('缩略图上传失败: $e');
     }
 
     _log.info('Upload complete: $key');
@@ -228,6 +255,247 @@ class UploadService {
       hashHex,
       encrypted.length,
       thumbData: thumbJpeg,
+    );
+  }
+
+  /// Repairs missing thumbnail/preview objects for an existing original.
+  Future<UploadResult> _repairExisting({
+    required String key,
+    required String hashHex,
+    required String thumbKey,
+    required String previewKey,
+    required Map<String, String> remoteMeta,
+    required Uint8List plaintext,
+    required Uint8List? thumbnailBytes,
+    required Uint8List? preview,
+    required bool needsPreview,
+    required String mimeType,
+    required bool isVideo,
+    required Uint8List masterKey,
+    required String fileName,
+    required bool Function() isCancelled,
+  }) async {
+    Uint8List? repairedThumb;
+    try {
+      final thumbExists = await _s3.objectExists(thumbKey);
+      if (isCancelled()) throw const UploadCancelledException();
+      if (!thumbExists) {
+        final thumbJpeg = _prepareThumbnail(plaintext, thumbnailBytes, isVideo);
+        if (thumbJpeg == null) {
+          return UploadResult.error('缩略图缺失且无法重新生成: $fileName');
+        }
+        await _putThumbnail(
+          thumbKey,
+          thumbJpeg,
+          mimeType: mimeType,
+          isVideo: isVideo,
+          masterKey: masterKey,
+        );
+        repairedThumb = thumbJpeg;
+      }
+    } on UploadCancelledException {
+      rethrow;
+    } on Exception catch (e) {
+      _log.severe('Thumbnail repair failed: $e');
+      return UploadResult.error('修复缩略图失败: $e');
+    }
+
+    if (preview != null) {
+      try {
+        final previewExists = await _s3.objectExists(previewKey);
+        if (isCancelled()) throw const UploadCancelledException();
+        if (!previewExists) {
+          final wrappedDek = remoteMeta[_remoteMetaDek];
+          if (wrappedDek == null) {
+            _log.warning('Cannot repair preview without original DEK: $key');
+          } else {
+            await _repairPreview(
+              previewKey: previewKey,
+              preview: preview,
+              wrappedDekB64: wrappedDek,
+              masterKey: masterKey,
+            );
+          }
+        }
+      } on UploadCancelledException {
+        rethrow;
+      } on _PreviewUnwrapException catch (e) {
+        _log.warning('Preview repair skipped: ${e.cause}');
+      } on Exception catch (e) {
+        _log.severe('Preview repair failed: $e');
+        return UploadResult.error('修复预览失败: $e');
+      }
+    } else if (needsPreview) {
+      try {
+        final previewExists = await _s3.objectExists(previewKey);
+        if (!previewExists) {
+          return UploadResult.error('预览文件缺失且无法重新生成: $fileName');
+        }
+      } on Exception catch (e) {
+        return UploadResult.error('检查预览文件失败: $e');
+      }
+    }
+
+    return UploadResult.remoteExists(
+      key,
+      hashHex,
+      thumbData: repairedThumb,
+    );
+  }
+
+  Future<void> _repairPreview({
+    required String previewKey,
+    required Uint8List preview,
+    required String wrappedDekB64,
+    required Uint8List masterKey,
+  }) async {
+    final Uint8List dek;
+    try {
+      dek = await _crypto.unwrapKey(
+        CryptoService.b64Decode(wrappedDekB64),
+        masterKey,
+      );
+    } on Exception catch (e) {
+      // A different vault's key cannot decrypt this object; leave it to the
+      // viewer's original fallback rather than retrying forever.
+      throw _PreviewUnwrapException(e);
+    }
+    try {
+      final hashHex = CryptoService.b64Encode(await _crypto.hash(preview));
+      final nonce = _crypto.generateNonce();
+      final encrypted = await _crypto.encrypt(preview, dek, nonce);
+      await _putPreview(previewKey, encrypted, hashHex);
+    } finally {
+      _crypto.secureFree(dek);
+    }
+  }
+
+  Uint8List? _prepareThumbnail(
+    Uint8List plaintext,
+    Uint8List? thumbnailBytes,
+    bool isVideo,
+  ) {
+    if (thumbnailBytes != null && thumbnailBytes.isNotEmpty) {
+      return thumbnailBytes;
+    }
+    if (isVideo) return null;
+    try {
+      final thumb = buildThumbnailJpeg(plaintext);
+      if (thumb != null) {
+        _log.fine('Thumbnail generated: ${thumb.length} bytes');
+      }
+      return thumb;
+    } on Exception catch (e) {
+      _log.warning('Thumbnail generation failed: $e');
+      return null;
+    }
+  }
+
+  Future<void> _putOriginal({
+    required String key,
+    required Uint8List encrypted,
+    required Uint8List wrappedDek,
+    required Uint8List nonce,
+    required String hashHex,
+    required String fileName,
+    required String mimeType,
+    required bool isVideo,
+    required bool hasPreview,
+    required bool Function() isCancelled,
+  }) async {
+    final metadata = {
+      'dek': CryptoService.b64Encode(wrappedDek),
+      'nonce': CryptoService.b64Encode(nonce),
+      'hash': hashHex,
+      'filename': fileName,
+      'mimetype': mimeType,
+      'isvideo': isVideo ? 'true' : 'false',
+      if (hasPreview) 'haspreview': 'true',
+    };
+    if (encrypted.length > kMultipartThreshold) {
+      await _uploadMultipart(
+        key,
+        encrypted,
+        metadata: metadata,
+        contentType: 'application/octet-stream',
+        isCancelled: isCancelled,
+      );
+      return;
+    }
+    _log.info('PUT to S3: $key (${encrypted.length} bytes)');
+    await withRetry(
+      () => _s3.putObject(
+        key,
+        encrypted,
+        metadata: metadata,
+        contentType: 'application/octet-stream',
+      ),
+      isRetryable: S3Service.isRetryable,
+      maxAttempts: kUploadMaxAttempts,
+      onRetry: (attempt, error, delay) => _log.warning(
+        'PUT $key attempt $attempt failed, '
+        'retry in ${delay.inMilliseconds}ms: $error',
+      ),
+    );
+  }
+
+  Future<void> _putPreview(
+    String previewKey,
+    Uint8List encryptedPreview,
+    String previewHashHex,
+  ) {
+    return withRetry(
+      () => _s3.putObject(
+        previewKey,
+        encryptedPreview,
+        metadata: {'hash': previewHashHex},
+        contentType: 'application/octet-stream',
+      ),
+      isRetryable: S3Service.isRetryable,
+      maxAttempts: kUploadMaxAttempts,
+      onRetry: (attempt, error, delay) => _log.warning(
+        'PUT preview $previewKey attempt $attempt failed, '
+        'retry in ${delay.inMilliseconds}ms: $error',
+      ),
+    );
+  }
+
+  Future<void> _putThumbnail(
+    String thumbKey,
+    Uint8List thumbJpeg, {
+    required String mimeType,
+    required bool isVideo,
+    required Uint8List masterKey,
+  }) async {
+    final thumbNonce = _crypto.generateNonce();
+    final thumbDek = _crypto.generateDek();
+    final Uint8List encryptedThumb;
+    final Uint8List wrappedThumbDek;
+    try {
+      encryptedThumb = await _crypto.encrypt(thumbJpeg, thumbDek, thumbNonce);
+      wrappedThumbDek = await _crypto.wrapKey(thumbDek, masterKey);
+    } finally {
+      _crypto.secureFree(thumbDek);
+    }
+    _log.info('PUT thumb to S3: $thumbKey (${encryptedThumb.length} bytes)');
+    await withRetry(
+      () => _s3.putObject(
+        thumbKey,
+        encryptedThumb,
+        metadata: {
+          'dek': CryptoService.b64Encode(wrappedThumbDek),
+          'nonce': CryptoService.b64Encode(thumbNonce),
+          'mimetype': mimeType,
+          'isvideo': isVideo ? 'true' : 'false',
+        },
+        contentType: 'application/octet-stream',
+      ),
+      isRetryable: S3Service.isRetryable,
+      maxAttempts: kUploadMaxAttempts,
+      onRetry: (attempt, error, delay) => _log.warning(
+        'PUT thumb $thumbKey attempt $attempt failed, '
+        'retry in ${delay.inMilliseconds}ms: $error',
+      ),
     );
   }
 
@@ -286,6 +554,13 @@ class UploadService {
   static bool _neverCancelled() => false;
 }
 
+/// Internal marker: the remote object's wrapped DEK cannot be opened with
+/// the current master key, so preview repair is not possible.
+class _PreviewUnwrapException implements Exception {
+  const _PreviewUnwrapException(this.cause);
+  final Object cause;
+}
+
 class UploadResult {
   final bool success;
   final String? s3Key;
@@ -319,10 +594,16 @@ class UploadResult {
         thumbData: thumbData,
       );
 
-  factory UploadResult.remoteExists(String key, String hash) => UploadResult._(
+  factory UploadResult.remoteExists(
+    String key,
+    String hash, {
+    Uint8List? thumbData,
+  }) =>
+      UploadResult._(
         success: true,
         s3Key: key,
         fileHash: hash,
+        thumbData: thumbData,
         remoteExists: true,
       );
 

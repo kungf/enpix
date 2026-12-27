@@ -160,6 +160,23 @@ void main() {
     });
   });
 
+  test('headObjectInfo parses metadata and Content-Length', () async {
+    adapter.queueResponse(
+      const ScriptedResponse(
+        200,
+        headers: {
+          'content-length': '1234',
+          'x-amz-meta-mimetype': 'image/heic',
+        },
+      ),
+    );
+
+    final head = await s3.headObjectInfo('dev/files/a.enc');
+
+    expect(head.contentLength, 1234);
+    expect(head.metadata['x-amz-meta-mimetype'], 'image/heic');
+  });
+
   group('abortMultipartUpload', () {
     test('DELETEs ?uploadId', () async {
       adapter.queueResponse(const ScriptedResponse(204));

@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:enpix/presentation/shared/utils/format_bytes.dart';
+import 'package:enpix/core/utils/format_bytes.dart';
 
 void main() {
   test('formats bytes below 1 KB without a unit prefix', () {

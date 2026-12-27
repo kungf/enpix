@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:logging/logging.dart';
 import 'package:photo_manager/photo_manager.dart';
+import '../../core/constants/app_constants.dart';
+import '../../core/utils/format_bytes.dart';
 import '../crypto/credential_service.dart';
 import '../device_service.dart';
 import '../network/network_guard.dart';
@@ -11,6 +14,8 @@ import '../settings/upload_settings.dart';
 import '../storage/s3_service.dart';
 import '../cache/thumbnail_record.dart';
 import '../cache/thumbnail_store.dart';
+import 'asset_thumbnail_provider.dart';
+import 'media_formats.dart';
 import 'upload_service.dart';
 import 'upload_tracker.dart';
 import 'backup_task.dart';
@@ -30,9 +35,12 @@ class BackupManager extends StateNotifier<BackupTask> {
   final NetworkGuard _networkGuard;
   final UploadSettings Function() _readSettings;
   final DateTime Function() _now;
+  final AssetThumbnailProvider _thumbnailProvider;
+  final int _maxInMemoryUploadBytes;
 
   bool _cancelled = false;
   Completer<void>? _activeRun;
+  Future<void> _videoQueue = Future<void>.value();
 
   static UploadSettings _defaultSettings() => const UploadSettings();
 
@@ -46,8 +54,14 @@ class BackupManager extends StateNotifier<BackupTask> {
     this._networkGuard, {
     UploadSettings Function()? readSettings,
     DateTime Function()? now,
+    AssetThumbnailProvider? thumbnailProvider,
+    int? maxInMemoryUploadBytes,
   })  : _readSettings = readSettings ?? _defaultSettings,
         _now = now ?? DateTime.now,
+        _thumbnailProvider =
+            thumbnailProvider ?? const PhotoManagerThumbnailProvider(),
+        _maxInMemoryUploadBytes =
+            maxInMemoryUploadBytes ?? AppConstants.maxInMemoryUploadBytes,
         super(BackupTask(startedAt: DateTime.now()));
 
   bool get _hasActiveSession =>
@@ -103,19 +117,16 @@ class BackupManager extends StateNotifier<BackupTask> {
   }
 
   /// Start a force-full backup — re-uploads everything regardless of S3 state.
-  Future<void> startForceFull() =>
-      _trackRun(() => _startFull(force: true, uploadErrorReport: true));
+  Future<void> startForceFull() => _trackRun(() => _startFull(force: true));
 
   /// Start a backup with full scan (incremental).
   /// Uses local manifest to find boundary — uploads all photos newer than the first uploaded one.
-  Future<void> startFull({bool uploadErrorReport = true}) => _trackRun(
-        () => _startFull(force: false, uploadErrorReport: uploadErrorReport),
-      );
+  ///
+  /// Error reports are never uploaded automatically; only an explicit
+  /// [reportErrors] action from the user sends diagnostics.
+  Future<void> startFull() => _trackRun(() => _startFull(force: false));
 
-  Future<void> _startFull({
-    required bool force,
-    required bool uploadErrorReport,
-  }) async {
+  Future<void> _startFull({required bool force}) async {
     if (state.isRunning) {
       _log.warning('Backup already running, ignoring');
       return;
@@ -191,7 +202,7 @@ class BackupManager extends StateNotifier<BackupTask> {
     final toUpload = pending.reversed.toList();
 
     _log.info('Found ${toUpload.length} new photos to backup');
-    await _doBackup(toUpload, uploadErrorReport: uploadErrorReport);
+    await _doBackup(toUpload);
   }
 
   /// Start a backup with a pre-loaded list of assets.
@@ -230,14 +241,11 @@ class BackupManager extends StateNotifier<BackupTask> {
     ];
     final pending = await _selectPending(eligible, force: false);
 
-    await _doBackup(pending, uploadErrorReport: true);
+    await _doBackup(pending);
   }
 
   /// Core backup loop.
-  Future<void> _doBackup(
-    List<AssetEntity> pending, {
-    required bool uploadErrorReport,
-  }) async {
+  Future<void> _doBackup(List<AssetEntity> pending) async {
     if (!_hasActiveSession) {
       _log.warning('Session not active — backup aborted');
       state = state.copyWith(
@@ -291,6 +299,7 @@ class BackupManager extends StateNotifier<BackupTask> {
               sizeBytes: r.size > 0 ? r.size : null,
             );
             skipped++;
+            await _cacheThumbnail(r);
           } else {
             await _tracker.markUploaded(
               r.assetId,
@@ -299,38 +308,7 @@ class BackupManager extends StateNotifier<BackupTask> {
             );
             completed++;
             totalBytes += r.size;
-            // Persist thumbnail keyed by content hash — failure is non-fatal.
-            final thumbData = r.thumbData;
-            final fileHash = r.fileHash;
-            final createdAt = r.createdAt;
-            final record = ThumbnailRecord.fromUpload(
-              fileHash: fileHash,
-              thumbnailKey: fileHash != null && createdAt != null
-                  ? _s3.makeThumbKey(fileHash, createdAt)
-                  : null,
-              assetId: r.assetId,
-              fileName: r.fileName,
-              mimeType: r.mimeType,
-              createdAt: createdAt,
-              uploadedAt: r.uploadedAt,
-              originalSize: r.originalSize,
-              thumbData: thumbData,
-            );
-            if (record != null && thumbData != null) {
-              try {
-                await _thumbnailStore.save(record, thumbData);
-              } on ArgumentError catch (e) {
-                _log.warning(
-                  'Thumbnail cache save rejected: ${r.fileName} — $e',
-                );
-              } on Exception catch (e, st) {
-                _log.warning(
-                  'Thumbnail cache save failed: ${r.fileName} — $e',
-                  e,
-                  st,
-                );
-              }
-            }
+            await _cacheThumbnail(r);
           }
         } else {
           failed++;
@@ -358,19 +336,6 @@ class BackupManager extends StateNotifier<BackupTask> {
       await _thumbnailStore.flush();
     } on Exception catch (e) {
       _log.warning('Thumbnail index flush failed: $e');
-    }
-
-    // Upload error report to S3 debug directory if there were failures.
-    // Errors here are non-fatal — log but don't crash the backup.
-    if (errors.isNotEmpty &&
-        !_cancelled &&
-        uploadErrorReport &&
-        _hasActiveSession) {
-      try {
-        await _uploadErrorReport(errors, completed, failed, skipped);
-      } catch (e, st) {
-        _log.warning('Failed to upload error report: $e\n$st');
-      }
     }
 
     // Only update state if a new backup hasn't already started.
@@ -484,30 +449,122 @@ class BackupManager extends StateNotifier<BackupTask> {
     state = BackupTask(startedAt: DateTime.now());
   }
 
+  Future<void> _cacheThumbnail(_AssetResult r) async {
+    final thumbData = r.thumbData;
+    if (thumbData == null) return;
+    final fileHash = r.fileHash;
+    final createdAt = r.createdAt;
+    final record = ThumbnailRecord.fromUpload(
+      fileHash: fileHash,
+      thumbnailKey: fileHash != null && createdAt != null
+          ? _s3.makeThumbKey(fileHash, createdAt)
+          : null,
+      assetId: r.assetId,
+      fileName: r.fileName,
+      mimeType: r.mimeType,
+      createdAt: createdAt,
+      uploadedAt: r.uploadedAt,
+      originalSize: r.originalSize,
+      thumbData: thumbData,
+      isVideo: r.isVideo,
+    );
+    if (record == null) return;
+    try {
+      await _thumbnailStore.save(record, thumbData);
+    } on ArgumentError catch (e) {
+      _log.warning('Thumbnail cache save rejected: ${r.fileName} — $e');
+    } on Exception catch (e, st) {
+      _log.warning('Thumbnail cache save failed: ${r.fileName} — $e', e, st);
+    }
+  }
+
   /// Process one asset: read → upload → return result.
-  /// Designed to run concurrently via [Future.wait] for throughput.
+  ///
+  /// Photos run concurrently; videos are serialized so at most one
+  /// plaintext+encrypted video buffer is live at a time.
   Future<_AssetResult?> _processAsset(AssetEntity asset) async {
     if (_cancelled) return null;
     if (!_hasActiveSession) {
       _cancelled = true;
       return null;
     }
+    if (asset.type == AssetType.video) {
+      return _enqueueVideo(() => _processAssetBody(asset));
+    }
+    return _processAssetBody(asset);
+  }
 
-    final label = asset.title?.isNotEmpty == true ? asset.title! : asset.id;
+  Future<_AssetResult?> _enqueueVideo(
+    Future<_AssetResult?> Function() action,
+  ) {
+    final run = _videoQueue.then((_) => action());
+    _videoQueue = run.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {},
+    );
+    return run;
+  }
+
+  Future<_AssetResult?> _processAssetBody(AssetEntity asset) async {
+    if (_cancelled) return null;
+    if (!_hasActiveSession) {
+      _cancelled = true;
+      return null;
+    }
+
+    final title = await _assetTitle(asset);
+    final label = title != null && title.isNotEmpty ? title : asset.id;
     final fileName = label.length > 40 ? '${label.substring(0, 40)}...' : label;
+    final isVideo = asset.type == AssetType.video;
+    final mimeType = resolveMimeType(
+      isVideo: isVideo,
+      mimeType: await _assetMimeType(asset),
+      fileName: label,
+    );
     state = state.copyWith(currentFileName: fileName);
 
+    final isLocal = await asset.isLocallyAvailable();
+    File? localFile;
+    try {
+      localFile = await asset.originFile;
+    } on Exception catch (e) {
+      _log.fine('Local file unavailable for $fileName: $e');
+    }
+    if (localFile != null) {
+      try {
+        final length = await localFile.length();
+        if (length > _maxInMemoryUploadBytes) {
+          _log.warning('File too large for in-memory upload: $fileName');
+          return _tooLarge(asset.id, fileName, isVideo: isVideo);
+        }
+      } on Exception catch (e) {
+        _log.fine('Size check skipped for $fileName: $e');
+      }
+    } else if (isVideo && !isLocal) {
+      // Never pull an iCloud video into RAM without knowing its size.
+      _log.warning('iCloud video size unknown, skipping: $fileName');
+      return _AssetResult(
+        assetId: asset.id,
+        fileName: fileName,
+        success: false,
+        error: 'iCloud 视频尚未下载到本机，暂不支持自动上传',
+      );
+    }
+
     // Check iCloud status before reading.
-    if (!await asset.isLocallyAvailable()) {
+    if (!isLocal) {
       _log.warning('iCloud photo, downloading: $fileName');
     }
 
-    // Read bytes via native API — no temp file.
+    // Read from the local file when available; fall back to the native
+    // byte API for iCloud-only assets.
     final Uint8List? plaintext;
     final tRead = DateTime.now();
     try {
-      plaintext = await asset.originBytes;
-    } catch (e, st) {
+      plaintext = localFile != null
+          ? await localFile.readAsBytes()
+          : await asset.originBytes;
+    } on Exception catch (e, st) {
       _log.severe('File read failed: $fileName', e, st);
       return _AssetResult(
         assetId: asset.id,
@@ -527,6 +584,38 @@ class BackupManager extends StateNotifier<BackupTask> {
         error: '文件不存在: $fileName',
       );
     }
+    if (plaintext.length > _maxInMemoryUploadBytes) {
+      return _tooLarge(asset.id, fileName, isVideo: isVideo);
+    }
+
+    Uint8List? thumbnailBytes;
+    try {
+      thumbnailBytes = await _thumbnailProvider.thumbnail(asset);
+    } on Exception catch (e) {
+      _log.warning('Native thumbnail failed for $fileName: $e');
+    }
+    Uint8List? previewBytes;
+    if (!isVideo &&
+        requiresJpegPreview(
+          plaintext,
+          mimeType: mimeType,
+          fileName: label,
+          isVideo: isVideo,
+        )) {
+      try {
+        previewBytes = await _thumbnailProvider.preview(asset);
+      } on Exception catch (e) {
+        _log.warning('Native preview failed for $fileName: $e');
+      }
+      if (previewBytes == null || previewBytes.isEmpty) {
+        return _AssetResult(
+          assetId: asset.id,
+          fileName: fileName,
+          success: false,
+          error: '无法生成预览，暂未上传: $fileName',
+        );
+      }
+    }
 
     if (_cancelled) return null;
     final sessionKey = _credService.sessionMasterKey;
@@ -545,9 +634,12 @@ class BackupManager extends StateNotifier<BackupTask> {
       final result = await _uploader.upload(
         plaintext: plaintext,
         fileName: fileName,
-        mimeType: asset.mimeType ?? 'image/jpeg',
+        mimeType: mimeType,
         createdAt: asset.createDateTime,
         masterKey: masterKey,
+        thumbnailBytes: thumbnailBytes,
+        previewBytes: previewBytes,
+        isVideo: isVideo,
         isCancelled: () => _cancelled,
       );
 
@@ -565,21 +657,21 @@ class BackupManager extends StateNotifier<BackupTask> {
           fileHash: result.fileHash,
           createdAt: asset.createDateTime,
           uploadedAt: _now(),
-          mimeType: asset.mimeType ?? 'image/jpeg',
+          mimeType: mimeType,
           originalSize: plaintext.length,
-        );
-      } else {
-        return _AssetResult(
-          assetId: asset.id,
-          fileName: fileName,
-          success: false,
-          error: result.error ?? '上传失败: $fileName',
+          isVideo: isVideo,
         );
       }
+      return _AssetResult(
+        assetId: asset.id,
+        fileName: fileName,
+        success: false,
+        error: result.error ?? '上传失败: $fileName',
+      );
     } on UploadCancelledException {
       _log.info('Upload cancelled: $fileName');
       return null;
-    } catch (e, st) {
+    } on Exception catch (e, st) {
       _log.severe('Upload exception: $fileName — $e', e, st);
       return _AssetResult(
         assetId: asset.id,
@@ -590,6 +682,44 @@ class BackupManager extends StateNotifier<BackupTask> {
     } finally {
       masterKey.fillRange(0, masterKey.length, 0);
     }
+  }
+
+  Future<String?> _assetTitle(AssetEntity asset) async {
+    final title = asset.title;
+    if (title != null && title.isNotEmpty) return title;
+    try {
+      return await asset.titleAsync;
+    } on Exception catch (e) {
+      _log.fine('titleAsync failed for ${asset.id}: $e');
+      return null;
+    }
+  }
+
+  Future<String?> _assetMimeType(AssetEntity asset) async {
+    final mime = asset.mimeType;
+    if (mime != null && mime.trim().isNotEmpty) return mime;
+    try {
+      return await asset.mimeTypeAsync;
+    } on Exception catch (e) {
+      _log.fine('mimeTypeAsync failed for ${asset.id}: $e');
+      return null;
+    }
+  }
+
+  _AssetResult _tooLarge(
+    String assetId,
+    String fileName, {
+    required bool isVideo,
+  }) {
+    final limit = formatBytes(_maxInMemoryUploadBytes);
+    final error =
+        isVideo ? '视频文件过大（超过 $limit），暂不支持自动上传' : '文件过大（超过 $limit），暂不支持自动上传';
+    return _AssetResult(
+      assetId: assetId,
+      fileName: fileName,
+      success: false,
+      error: error,
+    );
   }
 }
 
@@ -606,6 +736,7 @@ class _AssetResult {
   final DateTime? uploadedAt;
   final String? mimeType;
   final int? originalSize;
+  final bool isVideo;
 
   const _AssetResult({
     required this.assetId,
@@ -620,5 +751,6 @@ class _AssetResult {
     this.uploadedAt,
     this.mimeType,
     this.originalSize,
+    this.isVideo = false,
   });
 }

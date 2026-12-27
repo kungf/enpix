@@ -3,22 +3,34 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:logging/logging.dart';
 
+import 'package:enpix/core/constants/app_constants.dart';
 import 'package:enpix/core/errors/storage_exception.dart';
+import 'package:enpix/core/utils/format_bytes.dart';
 import 'package:enpix/core/utils/retry.dart';
 import 'package:enpix/services/cache/thumbnail_record.dart';
 import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/cloud/cloud_media.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
 import 'package:enpix/services/storage/s3_service.dart';
+import 'package:enpix/services/upload/media_formats.dart';
 
 /// S3 user-metadata header names (lowercased, as returned by
 /// [S3Service.headObject]).
 const String kMetadataDek = 'x-amz-meta-dek';
 const String kMetadataHash = 'x-amz-meta-hash';
 const String kMetadataFilename = 'x-amz-meta-filename';
+const String kMetadataMimeType = 'x-amz-meta-mimetype';
+const String kMetadataIsVideo = 'x-amz-meta-isvideo';
+const String kMetadataHasPreview = 'x-amz-meta-haspreview';
 
 /// Attempts per cloud operation: 1 initial + 2 retries for transient errors.
 const int kCloudMaxAttempts = 3;
+
+/// Encrypted thumbnails are bounded JPEGs; reject suspiciously large ones.
+const int kMaxThumbnailBytes = 8 * 1024 * 1024;
+
+/// AES-GCM / Poly1305 tag + nonce overhead on encrypted objects.
+const int _encryptionOverheadBytes = 64;
 
 /// Thrown when a cloud object cannot be listed, decrypted, or verified.
 class CloudMediaException implements Exception {
@@ -37,6 +49,8 @@ class CloudMediaContent {
     required this.bytes,
     required this.fileName,
     required this.hashVerified,
+    this.mimeType,
+    this.isVideo = false,
   });
 
   final Uint8List bytes;
@@ -47,6 +61,12 @@ class CloudMediaContent {
   /// True when the stored BLAKE2b hash matched the decrypted bytes.
   /// False for legacy objects uploaded without a hash.
   final bool hashVerified;
+
+  /// Media type from object metadata when available.
+  final String? mimeType;
+
+  /// True when object metadata marks this item as a video.
+  final bool isVideo;
 }
 
 class CloudDeleteFailure {
@@ -110,15 +130,36 @@ class CloudMediaRepository implements CloudMediaGateway {
   @override
   Future<List<CloudMedia>> listThumbnails() async {
     final objects = await _withRetry(() => _s3.listObjects('enpix/'));
+    final cached = await _cachedRecordsByFileId();
     final items = <CloudMedia>[];
     for (final object in objects) {
       if (!object.key.contains('/$kThumbnailsSegment/')) continue;
-      final media = CloudMedia.fromObject(object);
-      if (media != null) items.add(media);
+      var media = CloudMedia.fromObject(object);
+      if (media == null) continue;
+      final record = cached[media.fileId];
+      if (record != null && record.thumbnailKey == media.thumbnailKey) {
+        media = media.copyWith(
+          isVideo: record.isVideo || media.isVideo,
+          mimeType: record.mimeType ?? media.mimeType,
+        );
+      }
+      items.add(media);
     }
     _sortByNewest(items);
     _log.info('Listed ${items.length} cloud thumbnails');
     return List<CloudMedia>.unmodifiable(items);
+  }
+
+  Future<Map<String, ThumbnailRecord>> _cachedRecordsByFileId() async {
+    final store = _store;
+    if (store == null) return const <String, ThumbnailRecord>{};
+    try {
+      final records = await store.records();
+      return {for (final record in records) record.fileId: record};
+    } on Exception catch (e) {
+      _log.warning('Reading cached thumbnail metadata failed: $e');
+      return const <String, ThumbnailRecord>{};
+    }
   }
 
   /// Lists every locally cached thumbnail from the metadata index, newest
@@ -169,13 +210,21 @@ class CloudMediaRepository implements CloudMediaGateway {
       return cached;
     }
 
-    final meta = await _withRetry(() => _s3.headObject(media.thumbnailKey));
+    final head = await _withRetry(() => _s3.headObjectInfo(media.thumbnailKey));
+    final meta = head.metadata;
     final dekB64 = meta[kMetadataDek];
     if (dekB64 == null) {
       throw CloudMediaException('缩略图缺少解密元数据', cause: media.thumbnailKey);
     }
+    final length = head.contentLength;
+    if (length != null &&
+        length > kMaxThumbnailBytes + _encryptionOverheadBytes) {
+      throw CloudMediaException('缩略图文件异常过大', cause: media.thumbnailKey);
+    }
     final encrypted = await _withRetry(() => _s3.getObject(media.thumbnailKey));
     final plaintext = await _decrypt(encrypted, dekB64);
+    final mimeType = _nonEmpty(meta[kMetadataMimeType]);
+    final isVideo = _isTruthy(meta[kMetadataIsVideo]) || media.isVideo;
 
     // Cache write failure must not hide a successful decrypt.
     try {
@@ -183,6 +232,8 @@ class CloudMediaRepository implements CloudMediaGateway {
         ThumbnailRecord(
           fileId: media.fileId,
           thumbnailKey: media.thumbnailKey,
+          mimeType: mimeType ?? media.mimeType,
+          isVideo: isVideo,
           createdAtMs: media.createdAt.millisecondsSinceEpoch,
           uploadedAtMs: media.uploadedAt?.millisecondsSinceEpoch,
           thumbnailSize: plaintext.length,
@@ -202,20 +253,153 @@ class CloudMediaRepository implements CloudMediaGateway {
   /// Downloads, decrypts, and integrity-checks the encrypted original.
   ///
   /// Throws [CloudMediaException] when the session is locked, metadata is
-  /// missing, or the BLAKE2b hash does not match the decrypted bytes.
+  /// missing, the object exceeds the in-memory download cap, or the BLAKE2b
+  /// hash does not match the decrypted bytes.
   @override
   Future<CloudMediaContent> fetchOriginal(CloudMedia media) async {
+    _requireSession();
+    final head = await _withRetry(() => _s3.headObjectInfo(media.originalKey));
+    return _downloadOriginal(media, head);
+  }
+
+  /// Downloads the best bytes for viewing.
+  ///
+  /// HEIC/RAW-looking originals with a JPEG preview return the smaller,
+  /// universally-displayable preview instead of downloading the original.
+  /// Preview failures are logged and fall back to the original.
+  Future<CloudMediaContent> fetchViewerContent(CloudMedia media) async {
+    _requireSession();
+    final head = await _withRetry(() => _s3.headObjectInfo(media.originalKey));
+    return _viewerContentFromHead(media, head);
+  }
+
+  Future<CloudMediaContent> _viewerContentFromHead(
+    CloudMedia media,
+    S3ObjectHead head,
+  ) async {
+    final meta = head.metadata;
+    final mimeType = _mimeTypeFor(meta, media);
+    final fileName = _nonEmpty(meta[kMetadataFilename]);
+    final isVideo = _isVideoFor(meta, mimeType, media);
+    final wrappedDek = meta[kMetadataDek];
+    final expectsPreview = _isTruthy(meta[kMetadataHasPreview]) ||
+        mayNeedJpegPreview(mimeType: mimeType, fileName: fileName);
+    if (!isVideo && wrappedDek != null && expectsPreview) {
+      try {
+        final preview = await fetchPreview(media, wrappedDek);
+        if (preview != null && preview.isNotEmpty) {
+          return CloudMediaContent(
+            bytes: preview,
+            fileName: fileName,
+            hashVerified: false,
+            mimeType: 'image/jpeg',
+            isVideo: false,
+          );
+        }
+      } on CloudMediaException catch (e) {
+        if (_sessionMasterKey() == null) rethrow;
+        _log.warning('Preview unavailable, using original: $e');
+      } on Exception catch (e) {
+        _log.warning('Preview fetch failed, using original: $e');
+      }
+    }
+    return _downloadOriginal(media, head);
+  }
+
+  /// Downloads and decrypts the JPEG preview object, or null when absent.
+  ///
+  /// The preview is encrypted with the original's per-file DEK; passing the
+  /// original's wrapped DEK binds the preview to that file so a preview
+  /// object cannot be swapped in from another photo.
+  Future<Uint8List?> fetchPreview(
+    CloudMedia media,
+    String wrappedDekB64,
+  ) async {
+    _requireSession();
+    final key = media.previewKey;
+    if (key == null) return null;
+    final S3ObjectHead head;
+    try {
+      head = await _withRetry(() => _s3.headObjectInfo(key));
+    } on StorageException catch (e) {
+      final status = _httpStatus(e.cause);
+      if (status == 404 || status == 403) return null;
+      rethrow;
+    }
+    final length = head.contentLength;
+    if (length != null &&
+        length > AppConstants.maxPreviewBytes + _encryptionOverheadBytes) {
+      throw const CloudMediaException('预览文件异常过大');
+    }
+    final encrypted = await _withRetry(() => _s3.getObject(key));
+    final plaintext = await _decrypt(encrypted, wrappedDekB64);
+    await _verifyPreview(plaintext, head.metadata[kMetadataHash]);
+    return plaintext;
+  }
+
+  Future<void> _verifyPreview(
+    Uint8List plaintext,
+    String? expectedHash,
+  ) async {
+    if (plaintext.length > AppConstants.maxPreviewBytes) {
+      throw const CloudMediaException('预览文件异常过大');
+    }
+    if (!_isJpeg(plaintext)) {
+      throw const CloudMediaException('预览格式异常');
+    }
+    if (expectedHash == null) return;
+    final Uint8List expected;
+    try {
+      expected = CryptoService.b64Decode(expectedHash);
+    } on Exception catch (e) {
+      throw CloudMediaException('预览完整性校验失败', cause: e);
+    }
+    final actual = await _crypto.hash(plaintext);
+    if (!_crypto.secureCompare(actual, expected)) {
+      throw const CloudMediaException('预览完整性校验失败');
+    }
+  }
+
+  bool _isJpeg(Uint8List bytes) =>
+      bytes.length >= 3 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8 &&
+      bytes[2] == 0xFF;
+
+  void _requireSession() {
     if (_sessionMasterKey() == null) {
       throw const CloudMediaException('会话已锁定，请先解锁');
     }
-    final meta = await _withRetry(() => _s3.headObject(media.originalKey));
+  }
+
+  Future<CloudMediaContent> _downloadOriginal(
+    CloudMedia media,
+    S3ObjectHead head,
+  ) async {
+    final meta = head.metadata;
     final dekB64 = meta[kMetadataDek];
     if (dekB64 == null) {
       throw CloudMediaException('云端原始文件缺少解密元数据', cause: media.originalKey);
     }
+    final length = head.contentLength;
+    if (length != null &&
+        length >
+            AppConstants.maxInMemoryDownloadBytes + _encryptionOverheadBytes) {
+      throw CloudMediaException(
+        '文件过大（超过 ${formatBytes(AppConstants.maxInMemoryDownloadBytes)}），暂不支持打开',
+      );
+    }
 
     final encrypted = await _withRetry(() => _s3.getObject(media.originalKey));
     final plaintext = await _decrypt(encrypted, dekB64);
+    if (plaintext.length > AppConstants.maxInMemoryDownloadBytes) {
+      throw CloudMediaException(
+        '文件过大（超过 ${formatBytes(AppConstants.maxInMemoryDownloadBytes)}），暂不支持打开',
+      );
+    }
+    final mimeType = _mimeTypeFor(meta, media);
+    final isVideo = _isVideoFor(meta, mimeType, media);
+    final fileName = _nonEmpty(meta[kMetadataFilename]);
 
     final expectedHash = meta[kMetadataHash];
     if (expectedHash == null) {
@@ -223,8 +407,10 @@ class CloudMediaRepository implements CloudMediaGateway {
       _log.warning('No hash metadata for ${media.originalKey}');
       return CloudMediaContent(
         bytes: plaintext,
-        fileName: meta[kMetadataFilename],
+        fileName: fileName,
         hashVerified: false,
+        mimeType: mimeType,
+        isVideo: isVideo,
       );
     }
 
@@ -241,23 +427,71 @@ class CloudMediaRepository implements CloudMediaGateway {
     }
     return CloudMediaContent(
       bytes: plaintext,
-      fileName: meta[kMetadataFilename],
+      fileName: fileName,
       hashVerified: true,
+      mimeType: mimeType,
+      isVideo: isVideo,
     );
   }
 
-  /// Permanently deletes the original and thumbnail of every item.
+  String? _mimeTypeFor(Map<String, String> meta, CloudMedia media) {
+    final fromMeta = _nonEmpty(meta[kMetadataMimeType]);
+    if (fromMeta != null) return fromMeta.toLowerCase();
+    final fromMedia = _nonEmpty(media.mimeType);
+    if (fromMedia != null) return fromMedia.toLowerCase();
+    final fileName = _nonEmpty(meta[kMetadataFilename]);
+    if (fileName == null) return null;
+    return resolveMimeType(
+      isVideo: isVideoFileName(fileName),
+      fileName: fileName,
+    );
+  }
+
+  bool _isVideoFor(
+    Map<String, String> meta,
+    String? mimeType,
+    CloudMedia media,
+  ) {
+    if (_isTruthy(meta[kMetadataIsVideo])) return true;
+    if (isVideoMimeType(mimeType)) return true;
+    if (media.isVideo) return true;
+    return isVideoFileName(_nonEmpty(meta[kMetadataFilename]));
+  }
+
+  static bool _isTruthy(String? value) {
+    final v = value?.trim().toLowerCase();
+    return v == 'true' || v == '1' || v == 'yes';
+  }
+
+  static String? _nonEmpty(String? value) {
+    final v = value?.trim();
+    return v == null || v.isEmpty ? null : v;
+  }
+
+  /// Permanently deletes the original, thumbnail, and derived preview.
   ///
-  /// A missing object counts as deleted (DELETE is idempotent); other
+  /// Derived objects are removed best-effort first so a missing preview
+  /// (some S3 providers answer 403) cannot make a successful original delete
+  /// look failed. A missing original counts as deleted; other original
   /// failures are collected so one bad item does not block the rest.
   @override
   Future<CloudDeleteReport> deleteAll(Iterable<CloudMedia> items) async {
     var deleted = 0;
     final failures = <CloudDeleteFailure>[];
     for (final item in items) {
+      final derivedKeys = <String>[
+        item.thumbnailKey,
+        if (_shouldDeletePreview(item)) item.previewKey!,
+      ];
+      for (final key in derivedKeys) {
+        try {
+          await _deleteObject(key);
+        } on Exception catch (e) {
+          _log.warning('Derived object delete failed (orphaned): $key — $e');
+        }
+      }
       try {
         await _deleteObject(item.originalKey);
-        await _deleteObject(item.thumbnailKey);
       } on Exception catch (e) {
         _log.warning('Delete failed: ${item.originalKey} — $e');
         failures.add(CloudDeleteFailure(media: item, error: e));
@@ -280,12 +514,20 @@ class CloudMediaRepository implements CloudMediaGateway {
     );
   }
 
+  static bool _shouldDeletePreview(CloudMedia item) {
+    if (item.previewKey == null || item.isVideo) return false;
+    final mime = item.mimeType;
+    if (mime == null) return true;
+    return mayNeedJpegPreview(mimeType: mime);
+  }
+
   Future<void> _deleteObject(String key) async {
     try {
       await _withRetry(() => _s3.deleteObject(key));
     } on StorageException catch (e) {
-      // Some S3-compatible servers report 404 for an already-missing key.
-      if (_httpStatus(e.cause) == 404) return;
+      // Some S3-compatible servers report 404/403 for an already-missing key.
+      final status = _httpStatus(e.cause);
+      if (status == 404 || status == 403) return;
       rethrow;
     }
   }

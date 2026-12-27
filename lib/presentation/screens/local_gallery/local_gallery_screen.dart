@@ -716,11 +716,15 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     _CloudView cloudView,
     List<AssetEntity> localAssets,
   ) {
-    final cloudItems = _filter == 'videos'
-        ? const <CloudMedia>[]
-        : <CloudMedia>[
-            for (final day in cloudView.allDays) ...day.items,
-          ];
+    final typeFilter = switch (_filter) {
+      'photos' => TimelineTypeFilter.photos,
+      'videos' => TimelineTypeFilter.videos,
+      _ => TimelineTypeFilter.all,
+    };
+    final cloudItems = filterCloudMediaForTimeline(
+      [for (final day in cloudView.allDays) ...day.items],
+      typeFilter,
+    );
     final knownLocalIds =
         _allLocalAssetIds ?? <String>{for (final asset in _assets) asset.id};
     return buildUnifiedTimeline(
