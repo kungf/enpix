@@ -9,10 +9,41 @@ import 'package:mocktail/mocktail.dart';
 import 'package:enpix/core/theme/app_theme.dart';
 import 'package:enpix/presentation/screens/settings/widgets/security_section.dart';
 import 'package:enpix/services/providers.dart';
+import 'package:enpix/services/cache/thumbnail_record.dart';
+import 'package:enpix/services/cache/thumbnail_store.dart';
 import 'package:enpix/services/crypto/credential_service.dart';
 import 'package:enpix/services/crypto/crypto_service.dart';
+import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
+import 'package:enpix/services/upload/upload_tracker.dart';
 
 class _FakeSecureStorage extends Mock implements FlutterSecureStorage {}
+
+class _FakeThumbnailStore implements ThumbnailStore {
+  bool cleared = false;
+
+  @override
+  Future<Uint8List?> load(String fileId) async => null;
+
+  @override
+  Future<void> save(ThumbnailRecord record, Uint8List jpeg) async {}
+
+  @override
+  Future<void> delete(String fileId) async {}
+
+  @override
+  Future<void> clear() async {
+    cleared = true;
+  }
+
+  @override
+  Future<List<ThumbnailRecord>> records() async => const [];
+
+  @override
+  Future<int> sizeInBytes() async => 0;
+
+  @override
+  Future<void> flush() async {}
+}
 
 /// Fast deterministic stand-in for key wrapping so widget tests don't depend
 /// on real async crypto under the fake clock.
@@ -39,6 +70,7 @@ void main() {
   late Map<String, String> backing;
   late CredentialService cred;
   late ProviderContainer container;
+  late _FakeThumbnailStore thumbnails;
 
   /// Bypasses the real (slow) Argon2id crypto: activates a session holding
   /// this Master Key directly.
@@ -68,10 +100,16 @@ void main() {
       (inv) async => backing.remove(inv.namedArguments[#key] as String),
     );
     cred = CredentialService(_FakeCrypto(), storage);
+    thumbnails = _FakeThumbnailStore();
 
     container = ProviderContainer(
       overrides: [
         credentialServiceProvider.overrideWith((ref) => cred),
+        thumbnailStoreProvider.overrideWithValue(thumbnails),
+        cloudThumbnailLoaderProvider
+            .overrideWithValue(ThumbnailLoader<String>()),
+        uploadTrackerProvider
+            .overrideWithValue(UploadTracker(storage: storage)),
       ],
     );
   });
@@ -81,20 +119,6 @@ void main() {
   });
 
   Future<void> pumpSecuritySection(WidgetTester tester) async {
-    // EnpixSection wraps EnpixListTile in a colored DecoratedBox, which
-    // Flutter flags as hiding ink splashes — a pre-existing cosmetic
-    // warning, not behavior under test.
-    final previousOnError = FlutterError.onError;
-    final flutterErrors = <FlutterErrorDetails>[];
-    FlutterError.onError = flutterErrors.add;
-    addTearDown(() {
-      FlutterError.onError = previousOnError;
-      final unexpected = flutterErrors
-          .where((e) => !e.toString().contains('may be invisible'))
-          .toList();
-      expect(unexpected, isEmpty, reason: '$unexpected');
-    });
-
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
@@ -288,6 +312,65 @@ void main() {
         expect(find.text('请先设置加密密码，再关闭刷脸解锁'), findsOneWidget);
         expect(backing.containsKey('device_kek_v1'), isTrue);
         expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+      },
+    );
+  });
+
+  group('restore from cloud', () {
+    testWidgets(
+      'prompts for S3 credentials when they are missing',
+      (tester) async {
+        await pumpSecuritySection(tester);
+
+        await tester.tap(find.text('从云端恢复'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('请先填写 S3 Access Key 和 Secret Key 并保存'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'prompts for endpoint and bucket when they are missing',
+      (tester) async {
+        backing['access_key_v2'] = 'AK';
+        backing['secret_key_v2'] = 'SK';
+        await pumpSecuritySection(tester);
+
+        await tester.tap(find.text('从云端恢复'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('请先配置 S3 Endpoint 和 Bucket'), findsOneWidget);
+      },
+    );
+  });
+
+  group('reset encryption data', () {
+    testWidgets(
+      'wipes keys and storage credentials and refreshes storage sections',
+      (tester) async {
+        backing['has_passphrase'] = 'true';
+        backing['access_key_v2'] = 'AK';
+        backing['secret_key_v2'] = 'SK';
+        backing['s3_endpoint'] = 'http://localhost:9000';
+        cred.restoreWithMasterKey(dummyKey);
+        cred.endSession();
+
+        await pumpSecuritySection(tester);
+        await tester.tap(find.widgetWithText(TextButton, '重置'));
+        await tester.pumpAndSettle();
+        expect(find.text('重置？'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(FilledButton, '重置'));
+        await tester.pumpAndSettle();
+
+        expect(backing.containsKey('has_passphrase'), isFalse);
+        expect(backing.containsKey('access_key_v2'), isFalse);
+        expect(backing.containsKey('secret_key_v2'), isFalse);
+        expect(thumbnails.cleared, isTrue);
+        expect(container.read(settingsVisibleTickProvider), 1);
       },
     );
   });

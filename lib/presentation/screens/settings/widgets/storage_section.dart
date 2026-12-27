@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:enpix/core/theme/context_ext.dart';
@@ -32,6 +34,9 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
   /// from Keychain rather than user-typed text).
   bool _skIsPlaceholder = false;
 
+  /// Whether a Secret Key is currently persisted in Keychain.
+  bool _hasStoredSecret = false;
+
   static const _skPlaceholder = '••••••••••••';
 
   @override
@@ -61,7 +66,8 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
       });
     } else if (!_skFocusNode.hasFocus &&
         _skCtrl.text.isEmpty &&
-        !_skIsPlaceholder) {
+        !_skIsPlaceholder &&
+        _hasStoredSecret) {
       // User left the field empty — restore placeholder if SK exists.
       _skCtrl.text = _skPlaceholder;
       setState(() {
@@ -77,19 +83,26 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
     final bk = await cred.getS3Bucket();
     final rg = await cred.getS3Region();
     final s3Creds = await cred.loadS3Credentials();
-    if (mounted) {
-      setState(() {
-        if (ep != null) _epCtrl.text = ep;
-        if (bk != null) _bkCtrl.text = bk;
-        if (rg != null) _rgCtrl.text = rg;
-        if (s3Creds != null) {
-          _akCtrl.text = s3Creds.accessKey;
-          _skCtrl.text = _skPlaceholder;
-          _skIsPlaceholder = true;
-          _obscureSk = false;
-        }
-      });
-    }
+    if (!mounted) return;
+    setState(() {
+      _epCtrl.text = ep ?? '';
+      _bkCtrl.text = bk ?? '';
+      _rgCtrl.text = rg ?? '';
+      _testResult = null;
+      if (s3Creds != null) {
+        _akCtrl.text = s3Creds.accessKey;
+        _skCtrl.text = _skPlaceholder;
+        _skIsPlaceholder = true;
+        _obscureSk = false;
+        _hasStoredSecret = true;
+      } else {
+        _akCtrl.clear();
+        _skCtrl.clear();
+        _skIsPlaceholder = false;
+        _obscureSk = true;
+        _hasStoredSecret = false;
+      }
+    });
   }
 
   Future<void> _test() async {
@@ -108,7 +121,7 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
       var ak = _akCtrl.text.trim();
       var sk = _skCtrl.text.trim();
       // Resolve placeholder to the real SK from Keychain.
-      if (_skIsPlaceholder && sk == _skPlaceholder) {
+      if (_hasStoredSecret && _skIsPlaceholder && sk == _skPlaceholder) {
         final cred = ref.read(credentialServiceProvider);
         final existing = await cred.loadS3Credentials();
         if (existing != null) {
@@ -176,7 +189,7 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
     var sk = _skCtrl.text.trim();
     if (!mounted) return;
     // Preserve existing SK when the placeholder was left unchanged.
-    if (_skIsPlaceholder && sk == _skPlaceholder) {
+    if (_hasStoredSecret && _skIsPlaceholder && sk == _skPlaceholder) {
       final existing = await cred.loadS3Credentials();
       if (existing != null) {
         ak = existing.accessKey;
@@ -192,6 +205,7 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
     }
     try {
       await cred.saveS3Credentials(ak, sk);
+      _hasStoredSecret = true;
       // Apply the new bucket/credentials to the shared client so subsequent
       // restore/sync calls use them (ensureConfigured is otherwise cached).
       await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
@@ -217,6 +231,9 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(settingsVisibleTickProvider, (previous, next) {
+      if (previous != next) unawaited(_load());
+    });
     return EnpixSection(
       header: 'S3 存储配置',
       children: [

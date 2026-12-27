@@ -615,4 +615,31 @@ void main() {
     expect(sk.controller?.text, isNot('saved-sk'));
     expect(sk.obscureText, isFalse);
   });
+
+  testWidgets('back button label stays on one line', (tester) async {
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+
+    final labelSize = tester.getSize(find.text('上一步'));
+    // A wrapped two-line label is ~40px tall; one line is ~20px.
+    expect(labelSize.height, lessThan(30));
+  });
+
+  testWidgets('empty secret field stays empty when blurred', (tester) async {
+    await pumpOnboarding(tester);
+    await tester.tap(find.byKey(const Key('onboarding_start')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('onboarding_secret_key')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('onboarding_endpoint')));
+    await tester.pump();
+
+    final sk = tester.widget<TextField>(
+      find.byKey(const Key('onboarding_secret_key')),
+    );
+    expect(sk.controller?.text, isEmpty);
+    expect(sk.obscureText, isTrue);
+  });
 }

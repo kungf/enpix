@@ -29,6 +29,7 @@ class _StorageStepState extends ConsumerState<StorageStep> {
   bool _obscureSk = true;
   bool _testing = false;
   bool _skIsPlaceholder = false;
+  bool _hasStoredSecret = false;
   String _error = '';
 
   static const _skPlaceholder = '••••••••••••';
@@ -60,7 +61,8 @@ class _StorageStepState extends ConsumerState<StorageStep> {
       });
     } else if (!_skFocusNode.hasFocus &&
         _skCtrl.text.isEmpty &&
-        !_skIsPlaceholder) {
+        !_skIsPlaceholder &&
+        _hasStoredSecret) {
       // User left the field empty — restore placeholder if SK exists.
       _skCtrl.text = _skPlaceholder;
       setState(() {
@@ -87,6 +89,7 @@ class _StorageStepState extends ConsumerState<StorageStep> {
         _skCtrl.text = _skPlaceholder;
         _skIsPlaceholder = true;
         _obscureSk = false;
+        _hasStoredSecret = true;
       }
     });
   }
@@ -112,7 +115,8 @@ class _StorageStepState extends ConsumerState<StorageStep> {
     final rg = _rgCtrl.text.trim();
     final ak = _akCtrl.text.trim();
     var sk = _skCtrl.text.trim();
-    final hasStoredSk = _skIsPlaceholder && sk == _skPlaceholder;
+    final hasStoredSk =
+        _hasStoredSecret && _skIsPlaceholder && sk == _skPlaceholder;
     if (ep.isEmpty ||
         bk.isEmpty ||
         ak.isEmpty ||
@@ -162,6 +166,7 @@ class _StorageStepState extends ConsumerState<StorageStep> {
       await cred.saveS3Bucket(bk);
       await cred.saveS3Region(region);
       await cred.saveS3Credentials(ak, sk);
+      _hasStoredSecret = true;
       if (!mounted) return;
       _setTesting(false);
       widget.onNext();

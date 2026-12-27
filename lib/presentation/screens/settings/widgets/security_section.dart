@@ -413,6 +413,7 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
     try {
       await cred.resetAll();
       if (!mounted) return;
+      ref.read(settingsVisibleTickProvider.notifier).state++;
       await _refreshSecurityState();
       _showSnack('加密数据已重置', isError: false);
     } catch (e) {
@@ -462,7 +463,13 @@ class _SecuritySectionState extends ConsumerState<SecuritySection> {
         await ref.read(s3ConfigServiceProvider).ensureConfigured(force: true);
     if (!mounted) return;
     if (s3Result != S3ConfigResult.configured) {
-      _showSnack('请先配置 S3 存储', isError: true);
+      final message = switch (s3Result) {
+        S3ConfigResult.missingCredentials =>
+          '请先填写 S3 Access Key 和 Secret Key 并保存',
+        S3ConfigResult.missingEndpoint => '请先配置 S3 Endpoint 和 Bucket',
+        S3ConfigResult.configured => '',
+      };
+      _showSnack(message, isError: true);
       return;
     }
 

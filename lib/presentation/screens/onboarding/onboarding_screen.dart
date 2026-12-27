@@ -81,7 +81,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                   builder: (context, busy, _) => Row(
                     children: [
                       SizedBox(
-                        width: 88,
+                        width: 112,
                         child: _step > 0
                             ? Align(
                                 alignment: Alignment.centerLeft,
@@ -111,7 +111,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
                         ),
                       ),
                       SizedBox(
-                        width: 88,
+                        width: 112,
                         child: Align(
                           alignment: Alignment.centerRight,
                           child: TextButton(
