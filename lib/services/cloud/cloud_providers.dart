@@ -4,12 +4,29 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:enpix/presentation/screens/cloud_gallery/cloud_gallery_controller.dart';
 import 'package:enpix/services/cloud/cloud_media_repository.dart';
+import 'package:enpix/services/cloud/cloud_trash_maintenance.dart';
+import 'package:enpix/services/cloud/cloud_trash_repository.dart';
 import 'package:enpix/services/cloud/photo_saver.dart';
 import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/storage/s3_config_service.dart';
 import 'package:enpix/services/thumbnail/thumbnail_loader.dart';
 
-/// Cloud object access (list, decrypt, verify, delete).
+/// Server-side trash moves, restore, and expiry cleanup.
+final cloudTrashRepositoryProvider = Provider<CloudTrashRepository>((ref) {
+  final config = ref.watch(s3ConfigServiceProvider);
+  return CloudTrashRepository(
+    s3: ref.watch(s3ServiceProvider),
+    ensureConfigured: () async =>
+        await config.ensureConfigured() == S3ConfigResult.configured,
+  );
+});
+
+/// Test seam for recycle-bin UI flows.
+final cloudTrashGatewayProvider = Provider<CloudTrashGateway>((ref) {
+  return ref.watch(cloudTrashRepositoryProvider);
+});
+
+/// Cloud object access (list, decrypt, verify, move-to-trash).
 final cloudMediaRepositoryProvider = Provider<CloudMediaRepository>((ref) {
   final creds = ref.watch(credentialServiceProvider);
   return CloudMediaRepository(
@@ -17,6 +34,22 @@ final cloudMediaRepositoryProvider = Provider<CloudMediaRepository>((ref) {
     crypto: ref.watch(cryptoServiceProvider),
     sessionMasterKey: () => creds.sessionMasterKey,
     store: ref.watch(thumbnailStoreProvider),
+    trash: ref.watch(cloudTrashRepositoryProvider),
+  );
+});
+
+/// Startup cleanup for expired trash items; also drops upload-tracker links
+/// so expired backups do not keep local photos marked as backed up.
+final cloudTrashMaintenanceProvider = Provider<CloudTrashMaintenance>((ref) {
+  final config = ref.watch(s3ConfigServiceProvider);
+  return CloudTrashMaintenance(
+    gateway: ref.watch(cloudTrashGatewayProvider),
+    tracker: ref.watch(uploadTrackerProvider),
+    ensureConfigured: config.ensureConfigured,
+    isSessionActive: () => ref.read(credentialServiceProvider).isSessionActive,
+    onPurged: (fileIds) async {
+      ref.read(timelineRefreshTickProvider.notifier).state++;
+    },
   );
 });
 
@@ -34,7 +67,9 @@ final cloudGalleryControllerProvider =
     photoSaver: ref.watch(photoSaverProvider),
     ensureConfigured: config.ensureConfigured,
     onDeleted: (fileIds) async {
-      await ref.read(uploadTrackerProvider).removeByFileIds(fileIds);
+      // Cloud delete moves items to trash; downgrade their records so they
+      // cannot authorize local deletion until restored.
+      await ref.read(uploadTrackerProvider).markTrashedByFileIds(fileIds);
       ref.read(timelineRefreshTickProvider.notifier).state++;
     },
   );

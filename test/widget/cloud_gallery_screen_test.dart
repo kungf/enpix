@@ -56,6 +56,7 @@ class _OfflineGateway implements CloudMediaGateway {
 class _ListGateway implements CloudMediaGateway {
   Completer<void>? listGate;
   int listCalls = 0;
+  int deleteCalls = 0;
 
   @override
   Future<List<CloudMedia>> listThumbnails() async {
@@ -76,8 +77,10 @@ class _ListGateway implements CloudMediaGateway {
       throw const CloudMediaException('none');
 
   @override
-  Future<CloudDeleteReport> deleteAll(Iterable<CloudMedia> items) async =>
-      const CloudDeleteReport(deleted: 0, failures: []);
+  Future<CloudDeleteReport> deleteAll(Iterable<CloudMedia> items) async {
+    deleteCalls++;
+    return CloudDeleteReport(deleted: items.length, failures: const []);
+  }
 }
 
 class _NoopPhotoSaver implements PhotoSaver {
@@ -276,5 +279,62 @@ void main() {
       ),
     );
     expect(enabledDelete.onPressed, isNotNull);
+  });
+
+  testWidgets('cloud delete confirms moving selection to recycle bin', (
+    tester,
+  ) async {
+    final gateway = _ListGateway();
+    final controller = CloudGalleryController(
+      repository: gateway,
+      photoSaver: _NoopPhotoSaver(),
+      ensureConfigured: () async => S3ConfigResult.configured,
+      now: () => DateTime(2026, 3, 10),
+    );
+    final loader = ThumbnailLoader<String>();
+    await loader.load(
+      'abc',
+      () async => Uint8List.fromList(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ'
+          'AAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+        ),
+      ),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        cloudGalleryControllerProvider.overrideWith((_) => controller),
+        cloudThumbnailLoaderProvider.overrideWithValue(loader),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const CloudGalleryScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    controller.toggleSelection(_cachedMedia().thumbnailKey);
+    await tester.pump();
+
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('移入回收站？'), findsOneWidget);
+    expect(
+      find.textContaining('保留 30 天，期间可恢复'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('移入回收站'));
+    await tester.pumpAndSettle();
+
+    expect(gateway.deleteCalls, 1);
+    expect(find.text('已移入回收站 1 张'), findsOneWidget);
+    expect(find.text('还没有云端照片'), findsOneWidget);
   });
 }

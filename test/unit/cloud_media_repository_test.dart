@@ -63,6 +63,13 @@ class _FakeS3 extends S3Service {
     return getResult;
   }
 
+  final Map<String, String> copiedTo = {};
+
+  @override
+  Future<void> copyObject(String sourceKey, String destinationKey) async {
+    copiedTo[sourceKey] = destinationKey;
+  }
+
   @override
   Future<void> deleteObject(String key) async {
     if (delete403Keys.contains(key)) {
@@ -257,7 +264,7 @@ void main() {
     expect(await repo.loadThumbnail(_media()), thumb.jpeg);
   });
 
-  test('purges the local cache after deleting cloud objects', () async {
+  test('purges the local cache after moving cloud objects to trash', () async {
     final s3 = _FakeS3();
     final store = _FakeStore();
     final repo = _repo(
@@ -271,22 +278,24 @@ void main() {
 
     expect(report.deleted, 1);
     expect(report.failures, isEmpty);
+    expect(s3.copiedTo, {
+      'enpix/dev/files/20260307/abc.enc':
+          'enpix/.trash/dev/files/20260307/abc.enc',
+      'enpix/dev/thumbs/20260307/abc_thumb.enc':
+          'enpix/.trash/dev/thumbs/20260307/abc_thumb.enc',
+      'enpix/dev/previews/20260307/abc_preview.enc':
+          'enpix/.trash/dev/previews/20260307/abc_preview.enc',
+    });
     expect(s3.deletedKeys, [
-      'enpix/dev/thumbs/20260307/abc_thumb.enc',
       'enpix/dev/previews/20260307/abc_preview.enc',
+      'enpix/dev/thumbs/20260307/abc_thumb.enc',
       'enpix/dev/files/20260307/abc.enc',
     ]);
     expect(store.deleted, ['abc']);
   });
 
-  test('delete ignores 403 on derived objects and skips preview for videos',
-      () async {
-    final s3 = _FakeS3()
-      ..delete403Keys.addAll({
-        'enpix/dev/thumbs/20260307/abc_thumb.enc',
-        'enpix/dev/previews/20260307/abc_preview.enc',
-        'enpix/dev/thumbs/20260307/vid_thumb.enc',
-      });
+  test('delete skips preview objects for videos', () async {
+    final s3 = _FakeS3();
     final store = _FakeStore();
     final repo = _repo(
       crypto: CryptoService(),
@@ -305,16 +314,45 @@ void main() {
       mimeType: 'video/quicktime',
     );
 
-    final report = await repo.deleteAll([_media(), video]);
+    final report = await repo.deleteAll([video]);
 
-    expect(report.deleted, 2);
+    expect(report.deleted, 1);
     expect(report.failures, isEmpty);
+    expect(s3.copiedTo.keys, [
+      'enpix/dev/files/20260307/vid.enc',
+      'enpix/dev/thumbs/20260307/vid_thumb.enc',
+    ]);
+    expect(s3.deletedKeys, [
+      'enpix/dev/thumbs/20260307/vid_thumb.enc',
+      'enpix/dev/files/20260307/vid.enc',
+    ]);
+  });
+
+  test('delete fails and rolls back active objects on a 403 delete', () async {
+    final s3 = _FakeS3()
+      ..delete403Keys.add('enpix/dev/thumbs/20260307/abc_thumb.enc');
+    final store = _FakeStore();
+    final repo = _repo(
+      crypto: CryptoService(),
+      master: Uint8List(32),
+      s3: s3,
+      store: store,
+    );
+
+    final report = await repo.deleteAll([_media()]);
+
+    expect(report.deleted, 0);
+    expect(report.failures, hasLength(1));
+    expect(store.deleted, isEmpty);
+    // Preview was deleted before the thumbnail failed; rollback copies it
+    // back and removes the trash copies.
     expect(
-      s3.deletedKeys,
-      [
-        'enpix/dev/files/20260307/abc.enc',
-        'enpix/dev/files/20260307/vid.enc',
-      ],
+      s3.copiedTo['enpix/.trash/dev/previews/20260307/abc_preview.enc'],
+      'enpix/dev/previews/20260307/abc_preview.enc',
+    );
+    expect(
+      s3.copiedTo['enpix/dev/thumbs/20260307/abc_thumb.enc'],
+      'enpix/.trash/dev/thumbs/20260307/abc_thumb.enc',
     );
   });
 

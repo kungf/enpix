@@ -54,6 +54,24 @@ void main() {
       expect(cfg.sizeGb, 100);
     });
 
+    test('migrates unversioned enabled config to disabled', () {
+      final legacy = TtlConfig.fromJson({
+        'timeEnabled': true,
+        'timeDays': 7,
+        'sizeEnabled': true,
+        'sizeGb': 50,
+      });
+      expect(legacy.timeEnabled, false);
+      expect(legacy.sizeEnabled, false);
+      expect(legacy.timeDays, 7);
+      expect(legacy.sizeGb, 50);
+      expect(legacy.isEnabled, false);
+    });
+
+    test('toJson writes the current config version', () {
+      expect(const TtlConfig().toJson()['v'], kTtlConfigVersion);
+    });
+
     test('toString shows config summary', () {
       const cfg = TtlConfig(timeEnabled: true, timeDays: 7);
       expect(cfg.toString(), contains('7d'));

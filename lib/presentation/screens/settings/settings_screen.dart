@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/core/theme/app_spacing.dart';
 import 'widgets/security_section.dart';
+import 'release_space_screen.dart';
 import 'widgets/upload_section.dart';
 import 'widgets/ttl_section.dart';
 import 'widgets/storage_section.dart';
@@ -34,6 +35,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
         children: const [
           UploadSection(),
+          ReleaseSpaceSection(),
           TtlSection(),
           SecuritySection(),
           StorageSection(),

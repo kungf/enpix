@@ -12,12 +12,16 @@ class SelectionActionBar extends StatelessWidget {
   final int count;
   final Future<void> Function() onUpload;
   final VoidCallback onCancel;
+  final VoidCallback? onDelete;
+  final bool isWorking;
 
   const SelectionActionBar({
     super.key,
     required this.count,
     required this.onUpload,
     required this.onCancel,
+    this.onDelete,
+    this.isWorking = false,
   });
 
   @override
@@ -36,12 +40,32 @@ class SelectionActionBar extends StatelessWidget {
         ),
         child: Row(
           children: [
-            TextButton(onPressed: onCancel, child: const Text('取消')),
+            TextButton(
+              onPressed: isWorking ? null : onCancel,
+              child: const Text('取消'),
+            ),
+            if (onDelete != null)
+              IconButton(
+                key: const Key('selection_delete_local'),
+                tooltip: '删除本地',
+                onPressed: isWorking ? null : onDelete,
+                icon: Icon(
+                  Icons.delete_outline_rounded,
+                  color: isWorking
+                      ? context.colors.labelTertiary
+                      : context.colors.brandRed,
+                ),
+              ),
             const Spacer(),
-            FilledButton.icon(
-              onPressed: onUpload,
-              icon: const Icon(Icons.cloud_upload_rounded, size: 18),
-              label: Text('上传所选 ($count)'),
+            Flexible(
+              child: FilledButton.icon(
+                onPressed: isWorking ? null : onUpload,
+                icon: const Icon(Icons.cloud_upload_rounded, size: 18),
+                label: Text(
+                  '上传所选 ($count)',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ),
           ],
         ),

@@ -8,8 +8,8 @@ import 'ttl_config.dart';
 
 /// Automatic local cleanup engine.
 ///
-/// Deletes device photos that have been backed up to S3 and exceed the
-/// configured TTL (time-to-live). Two strategies:
+/// Automatic local cleanup (advanced). Deletes device photos whose backup
+/// passed upload verification and exceed the configured TTL. Two strategies:
 ///
 /// - **Time-based**: delete backed-up photos older than N days.
 /// - **Size-based**: when total size of backed-up local photos exceeds N GB,
@@ -19,7 +19,7 @@ import 'ttl_config.dart';
 /// display deleted photos.
 class TtlEngine {
   final UploadTracker _tracker;
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  final FlutterSecureStorage _storage;
   final Logger _log = Logger('TtlEngine');
   static const _configKey = 'ttl_config';
   static const _lastRunKey = 'ttl_last_run';
@@ -29,7 +29,10 @@ class TtlEngine {
   bool _loaded = false;
   Future<void>? _loadFuture;
 
-  TtlEngine(this._tracker);
+  TtlEngine(
+    this._tracker, {
+    FlutterSecureStorage? storage,
+  }) : _storage = storage ?? const FlutterSecureStorage();
 
   /// Current TTL configuration.
   TtlConfig get config => _config;
@@ -50,15 +53,24 @@ class TtlEngine {
   Future<void> _doLoad() async {
     final json = await _storage.read(key: _configKey);
     if (json != null) {
-      _config = TtlConfig.fromJson(jsonDecode(json) as Map<String, dynamic>);
+      final raw = jsonDecode(json) as Map<String, dynamic>;
+      _config = TtlConfig.fromJson(raw);
+      final version = raw['v'] as int? ?? 1;
+      if (version < kTtlConfigVersion) {
+        await _storage.write(
+          key: _configKey,
+          value: jsonEncode(_config.toJson()),
+        );
+        _log.info('Migrated legacy TTL config to disabled: $_config');
+      }
     }
     _loaded = true;
     _log.info('Loaded TTL config: $_config');
   }
 
   Future<void> updateConfig(TtlConfig config) async {
-    _config = config;
     await _storage.write(key: _configKey, value: jsonEncode(config.toJson()));
+    _config = config;
     _log.info('Saved TTL config: $_config');
   }
 
@@ -119,10 +131,11 @@ class TtlEngine {
     _log.info('Time-based: deleting backed-up photos older than '
         '${_config.timeDays} days (before $cutoff)');
 
-    final uploadedIds = await _tracker.uploadedAssetIds;
-    if (uploadedIds.isEmpty) return 0;
+    // Only verified backups are safe to auto-release.
+    final verifiedIds = await _tracker.verifiedAssetIds;
+    if (verifiedIds.isEmpty) return 0;
 
-    final assets = await _getAssetsByIds(uploadedIds);
+    final assets = await _getAssetsByIds(verifiedIds);
     final toDelete = <AssetEntity>[];
     for (final asset in assets) {
       if (asset.createDateTime.isBefore(cutoff)) {
@@ -145,10 +158,10 @@ class TtlEngine {
     _log.info('Size-based: checking backed-up photo size '
         '(limit: ${_config.sizeGb} GB)');
 
-    final uploadedIds = await _tracker.uploadedAssetIds;
-    if (uploadedIds.isEmpty) return 0;
+    final verifiedIds = await _tracker.verifiedAssetIds;
+    if (verifiedIds.isEmpty) return 0;
 
-    final assets = await _getAssetsByIds(uploadedIds);
+    final assets = await _getAssetsByIds(verifiedIds);
     if (assets.isEmpty) return 0;
 
     // Calculate total size of backed-up photos still on device.

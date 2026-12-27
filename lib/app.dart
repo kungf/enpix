@@ -241,6 +241,29 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
     await _retryPendingKeystoreSync();
 
+    // Permanently purge cloud recycle-bin items older than 30 days. Skip TTL
+    // cleanup if trash reconciliation did not complete so a verified tracker
+    // record can never authorize deleting a local copy whose cloud object was
+    // already purged.
+    var trashCleanupOk = false;
+    if (credService.isSessionActive) {
+      try {
+        final purged =
+            await ref.read(cloudTrashMaintenanceProvider).purgeExpired();
+        trashCleanupOk = true;
+        if (purged > 0) {
+          _log.info('Trash cleanup purged $purged objects');
+        }
+      } catch (e) {
+        _log.warning('Trash cleanup error: $e');
+      }
+    }
+
+    if (!trashCleanupOk) {
+      _log.info('Skipping TTL cleanup: trash reconciliation unavailable');
+      return;
+    }
+
     // Run TTL cleanup after unlock.
     try {
       final deleted = await ref.read(ttlEngineProvider).run();

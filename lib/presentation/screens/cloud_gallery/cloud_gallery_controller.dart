@@ -90,7 +90,8 @@ class CloudGalleryState {
 /// Ensures S3 is configured before a listing attempt.
 typedef CloudConfigCheck = Future<S3ConfigResult> Function();
 
-/// Called with content file ids permanently deleted from the cloud.
+/// Called with content file ids removed from the active cloud listing
+/// (moved to trash).
 typedef CloudDeletedCallback = Future<void> Function(Set<String> fileIds);
 
 /// Owns cloud gallery loading, selection, delete, and save-to-album flows.
@@ -313,14 +314,15 @@ class CloudGalleryController extends StateNotifier<CloudGalleryState> {
     state = state.copyWith(selectedKeys: keys);
   }
 
-  /// Permanently deletes the selection. Returns null when nothing to do.
+  /// Moves the selection to the recycle bin (30-day retention). Returns null
+  /// when nothing to do.
   Future<CloudDeleteReport?> deleteSelected() async {
     final selected = _selectedItems();
     if (selected.isEmpty || state.isWorking || state.isLoading) return null;
 
     state = state.copyWith(
       isWorking: true,
-      workingLabel: '正在删除 ${selected.length} 张…',
+      workingLabel: '正在移入回收站 ${selected.length} 张…',
     );
     final report = await _repository.deleteAll(selected);
 

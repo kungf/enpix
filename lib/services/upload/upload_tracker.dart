@@ -11,18 +11,39 @@ class _UploadRecord {
   final int timestamp;
   final int size;
   final String? fileId;
-  const _UploadRecord(this.timestamp, this.size, {this.fileId});
+
+  /// True only when the upload passed post-upload HEAD/readback verification.
+  /// Legacy records loaded without `v` stay false so they are never treated
+  /// as safe to release.
+  final bool verified;
+
+  /// True while the cloud copy sits in the 30-day recycle bin. Trashed
+  /// backups remain linked for timeline display but are never eligible for
+  /// local release until restored.
+  final bool trashed;
+
+  const _UploadRecord(
+    this.timestamp,
+    this.size, {
+    this.fileId,
+    this.verified = false,
+    this.trashed = false,
+  });
 
   Map<String, dynamic> toJson() => {
         't': timestamp,
         's': size,
         if (fileId != null) 'f': fileId,
+        if (verified) 'v': true,
+        if (trashed) 'tr': true,
       };
 
   factory _UploadRecord.fromJson(Map<String, dynamic> json) => _UploadRecord(
         (json['t'] as num?)?.toInt() ?? 0,
         (json['s'] as num?)?.toInt() ?? 0,
         fileId: _fileId(json['f']),
+        verified: json['v'] == true,
+        trashed: json['tr'] == true,
       );
 
   static String? _fileId(Object? value) =>
@@ -146,10 +167,14 @@ class UploadTracker {
 
   /// Mark asset as uploaded with optional byte size and content file id.
   /// Does NOT persist immediately - call [save] after a batch.
+  ///
+  /// [verified] defaults to false (fail-closed); callers must pass true only
+  /// after post-upload verification succeeds.
   Future<void> markUploaded(
     String assetId, {
     int? sizeBytes,
     String? fileId,
+    bool verified = false,
   }) async {
     await _ensureLoaded();
     final ts = DateTime.now().millisecondsSinceEpoch;
@@ -157,24 +182,37 @@ class UploadTracker {
     final size = sizeBytes ?? existing?.size ?? 0;
     final nextFileId =
         fileId != null && fileId.isNotEmpty ? fileId : existing?.fileId;
-    _records[assetId] = _UploadRecord(ts, size, fileId: nextFileId);
+    _records[assetId] = _UploadRecord(
+      ts,
+      size,
+      fileId: nextFileId,
+      verified: verified,
+    );
     _dirty = true;
   }
 
   /// Attaches a content file id to an existing upload record without changing
   /// its original timestamp (or creates a record when missing). Used when an
   /// upload is skipped because the object already exists remotely.
+  ///
+  /// [verified] defaults to false and always reflects the latest check.
   Future<void> markLinked(
     String assetId, {
     required String fileId,
     int? sizeBytes,
+    bool verified = false,
   }) async {
     await _ensureLoaded();
     final existing = _records[assetId];
     final ts = existing?.timestamp ?? DateTime.now().millisecondsSinceEpoch;
     final size = sizeBytes ?? existing?.size ?? 0;
     final nextFileId = fileId.isNotEmpty ? fileId : existing?.fileId;
-    _records[assetId] = _UploadRecord(ts, size, fileId: nextFileId);
+    _records[assetId] = _UploadRecord(
+      ts,
+      size,
+      fileId: nextFileId,
+      verified: verified,
+    );
     _dirty = true;
   }
 
@@ -183,19 +221,49 @@ class UploadTracker {
     return _records.length;
   }
 
+  /// Active (non-trashed) uploaded asset ids, used for timeline status.
   Future<Set<String>> get uploadedAssetIds async {
     await _ensureLoaded();
-    return _records.keys.toSet();
+    return {
+      for (final entry in _records.entries)
+        if (!entry.value.trashed) entry.key,
+    };
+  }
+
+  /// Asset ids whose active backup passed post-upload verification. Only
+  /// these are eligible for local-original release or automatic cleanup.
+  Future<Set<String>> get verifiedAssetIds async {
+    await _ensureLoaded();
+    return {
+      for (final entry in _records.entries)
+        if (entry.value.verified && !entry.value.trashed) entry.key,
+    };
+  }
+
+  /// Unverified active records that already have a content file id. Backup
+  /// re-checks these remotely so pre-verification records can become
+  /// verified without re-uploading.
+  Future<Set<String>> get unverifiedAssetIdsWithFileId async {
+    await _ensureLoaded();
+    return {
+      for (final entry in _records.entries)
+        if (!entry.value.verified &&
+            !entry.value.trashed &&
+            entry.value.fileId != null)
+          entry.key,
+    };
   }
 
   /// Uploaded content file ids keyed by asset ID, for matching local photos
-  /// with cloud thumbnails. Legacy records without a hash are omitted.
+  /// with cloud thumbnails. Legacy and trashed records are omitted.
   Future<Map<String, String>> get uploadedFileIdsByAssetId async {
     await _ensureLoaded();
     final result = <String, String>{};
     for (final entry in _records.entries) {
       final fileId = entry.value.fileId;
-      if (fileId != null) result[entry.key] = fileId;
+      if (fileId != null && !entry.value.trashed) {
+        result[entry.key] = fileId;
+      }
     }
     return result;
   }
@@ -205,7 +273,7 @@ class UploadTracker {
     await _ensureLoaded();
     return {
       for (final entry in _records.entries)
-        if (entry.value.fileId == null) entry.key,
+        if (entry.value.fileId == null && !entry.value.trashed) entry.key,
     };
   }
 
@@ -225,11 +293,83 @@ class UploadTracker {
         existing.timestamp,
         existing.size,
         fileId: fileId,
+        verified: existing.verified,
+        trashed: existing.trashed,
       );
       _dirty = true;
       changed = true;
     }
     if (changed) await save();
+    return changed;
+  }
+
+  /// Marks records matching [fileIds] as trashed: their cloud copy is in the
+  /// recycle bin, so they stop counting as verified/active backups while
+  /// remaining linked for timeline display.
+  Future<int> markTrashedByFileIds(Iterable<String> fileIds) async {
+    await _ensureLoaded();
+    final targets = fileIds.where((id) => id.isNotEmpty).toSet();
+    if (targets.isEmpty) return 0;
+    var changed = 0;
+    for (final entry in _records.entries.toList()) {
+      final record = entry.value;
+      if (record.fileId == null || !targets.contains(record.fileId)) continue;
+      if (record.trashed && !record.verified) continue;
+      _records[entry.key] = _UploadRecord(
+        record.timestamp,
+        record.size,
+        fileId: record.fileId,
+        verified: false,
+        trashed: true,
+      );
+      _dirty = true;
+      changed++;
+    }
+    if (changed > 0) await save();
+    return changed;
+  }
+
+  /// Clears verified flags after switching to a different S3 target so old
+  /// backup proof cannot authorize local deletion in the new bucket.
+  Future<int> downgradeAllVerified() async {
+    await _ensureLoaded();
+    var changed = 0;
+    for (final entry in _records.entries.toList()) {
+      final record = entry.value;
+      if (!record.verified) continue;
+      _records[entry.key] = _UploadRecord(
+        record.timestamp,
+        record.size,
+        fileId: record.fileId,
+        trashed: record.trashed,
+      );
+      _dirty = true;
+      changed++;
+    }
+    if (changed > 0) await save();
+    return changed;
+  }
+
+  /// Restores records matching [fileIds] after they leave the recycle bin.
+  Future<int> markRestoredByFileIds(Iterable<String> fileIds) async {
+    await _ensureLoaded();
+    final targets = fileIds.where((id) => id.isNotEmpty).toSet();
+    if (targets.isEmpty) return 0;
+    var changed = 0;
+    for (final entry in _records.entries.toList()) {
+      final record = entry.value;
+      if (record.fileId == null || !targets.contains(record.fileId)) continue;
+      if (!record.trashed) continue;
+      _records[entry.key] = _UploadRecord(
+        record.timestamp,
+        record.size,
+        fileId: record.fileId,
+        verified: true,
+      );
+      _dirty = true;
+      changed++;
+    }
+    if (changed > 0) await save();
     return changed;
   }
 

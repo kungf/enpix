@@ -189,6 +189,65 @@ void main() {
     });
   });
 
+  group('copyObject', () {
+    const copyOk = '<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>';
+
+    test('copies server-side preserving metadata headers', () async {
+      configure(usePathStyle: true);
+      adapter.queueResponse(
+        const ScriptedResponse(200, body: copyOk, headers: xmlHeaders),
+      );
+
+      await s3.copyObject('enpix/a#b.enc', 'enpix/.trash/a#b.enc');
+
+      final request = adapter.requests.single;
+      expect(request.method, 'PUT');
+      expect(
+        request.uri.toString(),
+        contains('/photos/enpix/.trash/a%23b.enc'),
+      );
+      expect(
+        _header(request, 'x-amz-copy-source'),
+        '/photos/enpix/a%23b.enc',
+      );
+      expect(_header(request, 'x-amz-metadata-directive'), 'COPY');
+      expect(
+        _header(request, 'authorization'),
+        contains('x-amz-copy-source'),
+      );
+    });
+
+    test('rejects a 200 response containing an embedded Error', () async {
+      configure(usePathStyle: true);
+      adapter.queueResponse(
+        const ScriptedResponse(
+          200,
+          body:
+              '<Error><Code>InternalError</Code><Message>copy failed</Message>'
+              '</Error>',
+          headers: xmlHeaders,
+        ),
+      );
+
+      await expectLater(
+        s3.copyObject('enpix/a.enc', 'enpix/.trash/a.enc'),
+        throwsA(isA<StorageException>()),
+      );
+    });
+
+    test('rejects a 200 response without CopyObjectResult', () async {
+      configure(usePathStyle: true);
+      adapter.queueResponse(
+        const ScriptedResponse(200, body: '<Other/>', headers: xmlHeaders),
+      );
+
+      await expectLater(
+        s3.copyObject('enpix/a.enc', 'enpix/.trash/a.enc'),
+        throwsA(isA<StorageException>()),
+      );
+    });
+  });
+
   group('putObjectIfAbsent', () {
     test('sends If-None-Match: * and returns true on success', () async {
       configure(usePathStyle: true);

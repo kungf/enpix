@@ -8,6 +8,7 @@ import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/cloud_gallery_controller.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_day_section.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_media_opener.dart';
+import 'package:enpix/presentation/screens/cloud_gallery/cloud_trash_screen.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_selection_bar.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_empty_state.dart';
 import 'package:enpix/presentation/shared/widgets/enpix_error_state.dart';
@@ -161,6 +162,12 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen>
       title: const Text('云端'),
       actions: [
         IconButton(
+          key: const Key('cloud_trash_button'),
+          icon: const Icon(Icons.restore_from_trash_rounded),
+          tooltip: '回收站',
+          onPressed: _openTrash,
+        ),
+        IconButton(
           icon: const Icon(Icons.checklist_rounded),
           tooltip: '选择',
           onPressed: state.days.isEmpty ? null : controller.selectAllVisible,
@@ -268,13 +275,21 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen>
         media: media,
       );
 
+  Future<void> _openTrash() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const CloudTrashScreen()),
+    );
+    if (!mounted) return;
+    unawaited(ref.read(cloudGalleryControllerProvider.notifier).refresh());
+  }
+
   Future<void> _confirmDelete() async {
     final count = ref.read(cloudGalleryControllerProvider).selectedCount;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('永久删除云端照片'),
-        content: Text('将删除选中的 $count 张照片及其缩略图，此操作不可恢复。'),
+        title: const Text('移入回收站？'),
+        content: Text('将选中的 $count 张照片移入回收站，保留 30 天，期间可恢复。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -285,12 +300,13 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen>
             style: TextButton.styleFrom(
               foregroundColor: context.colors.brandRed,
             ),
-            child: const Text('永久删除'),
+            child: const Text('移入回收站'),
           ),
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true) return;
+    if (!mounted) return;
 
     final messenger = ScaffoldMessenger.of(context);
     final red = context.colors.brandRed;
@@ -305,12 +321,15 @@ class _CloudGalleryScreenState extends ConsumerState<CloudGalleryScreen>
         return;
       }
       final text = report.hasFailures
-          ? '已删除 ${report.deleted} 张，${report.failures.length} 张失败'
-          : '已删除 ${report.deleted} 张';
+          ? '已移入回收站 ${report.deleted} 张，${report.failures.length} 张失败'
+          : '已移入回收站 ${report.deleted} 张';
       messenger.showSnackBar(SnackBar(content: Text(text)));
-    } on Exception catch (e) {
+    } on Exception {
       messenger.showSnackBar(
-        SnackBar(content: Text('删除失败: $e'), backgroundColor: red),
+        SnackBar(
+          content: const Text('移动失败，请稍后重试'),
+          backgroundColor: red,
+        ),
       );
     }
   }

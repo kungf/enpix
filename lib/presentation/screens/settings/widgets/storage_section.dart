@@ -483,6 +483,13 @@ class _StorageSectionState extends ConsumerState<StorageSection> {
         final confirmed =
             await showStorageTargetChangeDialog(context, assessment);
         if (!confirmed || !mounted) return;
+        try {
+          await ref.read(uploadTrackerProvider).downgradeAllVerified();
+        } on Exception {
+          if (mounted) _showSnack('无法重置备份校验状态，请稍后重试', error: true);
+          return;
+        }
+        if (!mounted) return;
       }
 
       // Set the overwrite guard before persisting the new target so a crash

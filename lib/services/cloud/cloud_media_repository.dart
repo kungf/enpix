@@ -16,6 +16,8 @@ import 'package:enpix/services/crypto/media_metadata.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 import 'package:enpix/services/upload/media_formats.dart';
 
+import 'cloud_trash_repository.dart';
+
 /// S3 user-metadata header names (lowercased, as returned by
 /// [S3Service.headObject]).
 const String kMetadataDek = 'x-amz-meta-dek';
@@ -109,13 +111,20 @@ class CloudMediaRepository implements CloudMediaGateway {
     ThumbnailStore? store,
     int maxAttempts = kCloudMaxAttempts,
     Future<void> Function(Duration delay) sleep = _defaultSleep,
+    CloudTrashRepository? trash,
   })  : _s3 = s3,
         _crypto = crypto,
         _metadataCodec = MediaMetadataCodec(crypto),
         _sessionMasterKey = sessionMasterKey,
         _store = store,
         _maxAttempts = maxAttempts,
-        _sleep = sleep;
+        _sleep = sleep,
+        _trash = trash ??
+            CloudTrashRepository(
+              s3: s3,
+              maxAttempts: maxAttempts,
+              sleep: sleep,
+            );
 
   final Logger _log = Logger('CloudMediaRepository');
 
@@ -126,6 +135,7 @@ class CloudMediaRepository implements CloudMediaGateway {
   final ThumbnailStore? _store;
   final int _maxAttempts;
   final Future<void> Function(Duration delay) _sleep;
+  final CloudTrashRepository _trash;
 
   /// Lists every backup thumbnail under `enpix/`, newest day first.
   ///
@@ -545,32 +555,24 @@ class CloudMediaRepository implements CloudMediaGateway {
     return v == null || v.isEmpty ? null : v;
   }
 
-  /// Permanently deletes the original, thumbnail, and derived preview.
+  /// Atomically moves the original, thumbnail, and derived preview into the
+  /// Enpix recycle bin (retained 30 days) instead of permanently deleting.
   ///
-  /// Derived objects are removed best-effort first so a missing preview
-  /// (some S3 providers answer 403) cannot make a successful original delete
-  /// look failed. A missing original counts as deleted; other original
-  /// failures are collected so one bad item does not block the rest.
+  /// Required objects (original + thumbnail) must all copy and verify before
+  /// any active source is removed; failures are collected per item so one bad
+  /// item does not block the rest.
   @override
   Future<CloudDeleteReport> deleteAll(Iterable<CloudMedia> items) async {
     var deleted = 0;
     final failures = <CloudDeleteFailure>[];
     for (final item in items) {
-      final derivedKeys = <String>[
-        item.thumbnailKey,
-        if (_shouldDeletePreview(item)) item.previewKey!,
-      ];
-      for (final key in derivedKeys) {
-        try {
-          await _deleteObject(key);
-        } on Exception catch (e) {
-          _log.warning('Derived object delete failed (orphaned): $key — $e');
-        }
-      }
       try {
-        await _deleteObject(item.originalKey);
+        await _trash.trashMedia(
+          item,
+          includePreview: _shouldDeletePreview(item),
+        );
       } on Exception catch (e) {
-        _log.warning('Delete failed: ${item.originalKey} — $e');
+        _log.warning('Move to trash failed: ${item.originalKey} — $e');
         failures.add(CloudDeleteFailure(media: item, error: e));
         continue;
       }
@@ -579,12 +581,12 @@ class CloudMediaRepository implements CloudMediaGateway {
       try {
         await _store?.delete(item.fileId);
       } on Exception catch (e) {
-        // The cloud objects are gone; a local cache purge failure must not
-        // turn a successful delete into a failure.
+        // The cloud objects moved to trash; a local cache purge failure must
+        // not turn a successful move into a failure.
         _log.warning('Thumbnail cache purge failed: ${item.fileId} — $e');
       }
     }
-    _log.info('Deleted $deleted cloud items, ${failures.length} failed');
+    _log.info('Moved $deleted cloud items to trash, ${failures.length} failed');
     return CloudDeleteReport(
       deleted: deleted,
       failures: List<CloudDeleteFailure>.unmodifiable(failures),
@@ -596,17 +598,6 @@ class CloudMediaRepository implements CloudMediaGateway {
     final mime = item.mimeType;
     if (mime == null) return true;
     return mayNeedJpegPreview(mimeType: mime);
-  }
-
-  Future<void> _deleteObject(String key) async {
-    try {
-      await _withRetry(() => _s3.deleteObject(key));
-    } on StorageException catch (e) {
-      // Some S3-compatible servers report 404/403 for an already-missing key.
-      final status = _httpStatus(e.cause);
-      if (status == 404 || status == 403) return;
-      rethrow;
-    }
   }
 
   Future<Uint8List> _decrypt(Uint8List encrypted, String wrappedDekB64) {

@@ -276,12 +276,15 @@ void main() {
       when(() => tracker.isUploaded(any())).thenAnswer((_) async => false);
       when(() => tracker.uploadedAssetIdsWithoutFileId)
           .thenAnswer((_) async => <String>{});
+      when(() => tracker.unverifiedAssetIdsWithFileId)
+          .thenAnswer((_) async => <String>{});
       when(() => tracker.uploadedCount).thenAnswer((_) async => 0);
       when(
         () => tracker.markUploaded(
           any(),
           sizeBytes: any(named: 'sizeBytes'),
           fileId: any(named: 'fileId'),
+          verified: any(named: 'verified'),
         ),
       ).thenAnswer((_) async {});
       when(
@@ -289,6 +292,7 @@ void main() {
           any(),
           fileId: any(named: 'fileId'),
           sizeBytes: any(named: 'sizeBytes'),
+          verified: any(named: 'verified'),
         ),
       ).thenAnswer((_) async {});
       when(() => tracker.save()).thenAnswer((_) async {});
@@ -317,6 +321,7 @@ void main() {
           'asset-1',
           sizeBytes: 3,
           fileId: 'hash-1',
+          verified: true,
         ),
       ).called(1);
       verify(() => tracker.save()).called(1);
@@ -335,6 +340,7 @@ void main() {
           any(),
           sizeBytes: any(named: 'sizeBytes'),
           fileId: any(named: 'fileId'),
+          verified: any(named: 'verified'),
         ),
       );
       verifyNever(
@@ -342,6 +348,7 @@ void main() {
           any(),
           fileId: any(named: 'fileId'),
           sizeBytes: any(named: 'sizeBytes'),
+          verified: any(named: 'verified'),
         ),
       );
     });
@@ -380,6 +387,7 @@ void main() {
           'asset-1',
           sizeBytes: 3,
           fileId: 'hash-1',
+          verified: true,
         ),
       ).called(1);
       verifyNever(
@@ -387,6 +395,7 @@ void main() {
           'asset-2',
           sizeBytes: any(named: 'sizeBytes'),
           fileId: any(named: 'fileId'),
+          verified: any(named: 'verified'),
         ),
       );
 
@@ -401,6 +410,7 @@ void main() {
           'asset-2',
           sizeBytes: 3,
           fileId: 'hash-1',
+          verified: true,
         ),
       ).called(1);
     });
@@ -523,6 +533,7 @@ void main() {
           'asset-1',
           fileId: 'hash-1',
           sizeBytes: null,
+          verified: true,
         ),
       ).called(1);
       verifyNever(
@@ -530,6 +541,7 @@ void main() {
           any(),
           sizeBytes: any(named: 'sizeBytes'),
           fileId: any(named: 'fileId'),
+          verified: any(named: 'verified'),
         ),
       );
     });
@@ -549,6 +561,27 @@ void main() {
           'asset-1',
           fileId: 'hash-1',
           sizeBytes: null,
+          verified: true,
+        ),
+      ).called(1);
+    });
+
+    test('unverified records with a file id are re-checked remotely', () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      when(() => tracker.isUploaded('asset-1')).thenAnswer((_) async => true);
+      when(() => tracker.unverifiedAssetIdsWithFileId)
+          .thenAnswer((_) async => {'asset-1'});
+      uploader.result = UploadResult.remoteExists('key', 'hash-1');
+
+      await uploadManager.start([asset]);
+
+      expect(uploader.uploadedFileNames, ['photo.jpg']);
+      verify(
+        () => tracker.markLinked(
+          'asset-1',
+          fileId: 'hash-1',
+          sizeBytes: null,
+          verified: true,
         ),
       ).called(1);
     });
@@ -568,6 +601,7 @@ void main() {
           any(),
           fileId: any(named: 'fileId'),
           sizeBytes: any(named: 'sizeBytes'),
+          verified: any(named: 'verified'),
         ),
       );
     });

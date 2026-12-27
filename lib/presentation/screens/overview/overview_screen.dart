@@ -480,7 +480,6 @@ class _DeviceStatusCard extends ConsumerWidget {
       ),
     );
   }
-
 }
 
 class _DeviceRow extends StatelessWidget {
@@ -604,8 +603,8 @@ class _SystemStatusCard extends ConsumerWidget {
           const Divider(indent: 0),
           _StatusRow(
             icon: Icons.cleaning_services_rounded,
-            label: '本地清理',
-            status: '按需运行',
+            label: '自动释放',
+            status: '默认关闭',
             statusColor: context.colors.labelSecondary,
           ),
         ],

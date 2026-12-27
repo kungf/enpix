@@ -337,6 +337,48 @@ void main() {
     });
   });
 
+  group('release and trash transitions', () {
+    test('released local original remains visible as cloudOnly', () {
+      final cloud = _cloud('hash1', createdAt: DateTime(2026, 3, 9));
+
+      final sections = buildUnifiedTimeline(
+        localPhotos: const [],
+        localAssetIds: const {},
+        uploadedAssetIds: const {'asset1'},
+        cloudMedia: [cloud],
+        linkedFileIdByAssetId: const {'asset1': 'hash1'},
+        now: now,
+      );
+
+      expect(sections.single.items.single.key, 'cloud:hash1');
+      expect(
+        sections.single.items.single.status,
+        TimelineItemStatus.cloudOnly,
+      );
+    });
+
+    test('trashed or expired cloud backup shows localOnly once link is gone',
+        () {
+      final local = TimelineLocalPhoto(
+        assetId: 'asset1',
+        createdAt: DateTime(2026, 3, 9),
+      );
+      final afterTrash = buildUnifiedTimeline(
+        localPhotos: [local],
+        localAssetIds: const {'asset1'},
+        uploadedAssetIds: const {},
+        cloudMedia: const [],
+        linkedFileIdByAssetId: const {},
+        now: now,
+      );
+
+      expect(
+        afterTrash.single.items.single.status,
+        TimelineItemStatus.localOnly,
+      );
+    });
+  });
+
   group('filterCloudMediaForTimeline', () {
     final photo = _cloud('photo', createdAt: DateTime(2026, 3, 9));
     final video = CloudMedia(

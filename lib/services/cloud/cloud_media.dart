@@ -25,6 +25,7 @@ class CloudMediaKey {
     if (!key.endsWith(kThumbnailSuffix)) return null;
     final parts = key.split('/');
     if (parts.length < 4 || parts.first != kEnpixRoot) return null;
+    if (parts.contains(kTrashSegment)) return null;
     if (!parts.every(_isSafeSegment)) return null;
 
     // The thumbnail kind segment sits right before date/file, so prefixes

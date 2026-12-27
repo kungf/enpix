@@ -95,12 +95,16 @@ class BackupManager extends StateNotifier<BackupTask> {
   }) async {
     if (force) return List<AssetEntity>.of(assets);
     final missingLinkIds = await _tracker.uploadedAssetIdsWithoutFileId;
+    final unverifiedIds = await _tracker.unverifiedAssetIdsWithFileId;
     final pending = <AssetEntity>[];
     for (final asset in assets) {
       if (!await _tracker.isUploaded(asset.id)) {
         pending.add(asset);
-      } else if (missingLinkIds.contains(asset.id) &&
-          asset.type == AssetType.image) {
+      } else if ((missingLinkIds.contains(asset.id) &&
+              asset.type == AssetType.image) ||
+          unverifiedIds.contains(asset.id)) {
+        // Re-check pre-verification records remotely (images and videos)
+        // without re-uploading when the existing object validates.
         pending.add(asset);
       }
     }
@@ -359,6 +363,7 @@ class BackupManager extends StateNotifier<BackupTask> {
               r.assetId,
               fileId: r.fileHash ?? '',
               sizeBytes: r.size > 0 ? r.size : null,
+              verified: true,
             );
             skipped++;
             await _cacheThumbnail(r);
@@ -367,6 +372,7 @@ class BackupManager extends StateNotifier<BackupTask> {
               r.assetId,
               sizeBytes: r.size > 0 ? r.size : null,
               fileId: r.fileHash,
+              verified: true,
             );
             completed++;
             totalBytes += r.size;

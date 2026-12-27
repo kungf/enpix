@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -18,6 +19,7 @@ import 'package:enpix/services/providers.dart';
 import 'package:enpix/services/storage/s3_provider_presets.dart';
 import 'package:enpix/services/storage/s3_service.dart';
 import 'package:enpix/services/storage/s3_storage_change_guard.dart';
+import 'package:enpix/services/upload/upload_tracker.dart';
 
 class _FakeSecureStorage extends Mock implements FlutterSecureStorage {}
 
@@ -171,6 +173,8 @@ void main() {
         s3ServiceProvider.overrideWithValue(fakeS3),
         s3ClientFactoryProvider.overrideWithValue(() => probeS3),
         deviceServiceProvider.overrideWithValue(fakeDevice),
+        uploadTrackerProvider
+            .overrideWithValue(UploadTracker(storage: storage)),
         s3StorageChangeGuardProvider.overrideWithValue(guard),
         s3ProviderCatalogProvider.overrideWith((ref) async => _testCatalog),
       ],
@@ -386,6 +390,14 @@ void main() {
   testWidgets('guards bucket changes with keystore warning and supports cancel',
       (tester) async {
     setUpSavedConfig();
+    backing['upload_records'] = jsonEncode({
+      'asset': {
+        't': DateTime.now().millisecondsSinceEpoch,
+        's': 10,
+        'f': 'hash',
+        'v': true,
+      },
+    });
     when(() => guard.assess(any())).thenAnswer(
       (_) async => assessment(
         targetChanged: true,
@@ -415,6 +427,9 @@ void main() {
 
     expect(backing['s3_bucket'], 'new-bucket');
     expect(backing['keystore_overwrite_blocked_v1'], 'true');
+    final records =
+        jsonDecode(backing['upload_records']!) as Map<String, dynamic>;
+    expect((records['asset'] as Map).containsKey('v'), isFalse);
     expect(fakeS3.putKeys, isEmpty);
     expect(find.textContaining('未自动覆盖'), findsOneWidget);
   });

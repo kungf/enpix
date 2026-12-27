@@ -1,6 +1,9 @@
+import 'dart:typed_data';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:logging/logging.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'biometric/biometric_service.dart';
 import 'crypto/crypto_service.dart';
 import 'crypto/credential_service.dart';
@@ -8,6 +11,7 @@ import 'media/photo_permission_service.dart';
 import 'network/network_guard.dart';
 import 'onboarding/onboarding_service.dart';
 import 'settings/upload_settings_provider.dart';
+import 'release/space_release_service.dart';
 import 'storage/s3_provider_presets.dart';
 import 'storage/s3_service.dart';
 import 'upload/upload_tracker.dart';
@@ -75,6 +79,31 @@ final thumbnailStoreProvider = Provider<ThumbnailStore>((ref) {
 final ttlEngineProvider = Provider<TtlEngine>((ref) {
   return TtlEngine(ref.watch(uploadTrackerProvider));
 });
+
+/// Manual local-original release with verified-backup checks.
+final spaceReleaseServiceProvider = Provider<SpaceReleaseService>((ref) {
+  return SpaceReleaseService(tracker: ref.watch(uploadTrackerProvider));
+});
+
+/// Loads a small JPEG thumbnail for a local asset id on the release screen.
+typedef SpaceReleaseThumbnailLoader = Future<Uint8List?> Function(
+  String assetId,
+);
+
+final spaceReleaseThumbnailProvider =
+    Provider<SpaceReleaseThumbnailLoader>((ref) {
+  return (assetId) async {
+    final asset = await AssetEntity.fromId(assetId);
+    if (asset == null) return null;
+    return asset.thumbnailDataWithSize(
+      const ThumbnailSize(256, 256),
+      format: ThumbnailFormat.jpeg,
+    );
+  };
+});
+
+/// Incremented after local photo-library deletions so the gallery rescans.
+final localLibraryRefreshTickProvider = StateProvider<int>((ref) => 0);
 
 /// Manages decrypted temp files written for video playback and saving.
 final decryptedMediaTempStoreProvider =

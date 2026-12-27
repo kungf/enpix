@@ -113,6 +113,148 @@ void main() {
     });
   });
 
+  group('verification', () {
+    test('explicit verified records are serialized with a v flag', () async {
+      await tracker.markUploaded(
+        'a',
+        sizeBytes: 10,
+        fileId: 'h1',
+        verified: true,
+      );
+      await tracker.markLinked('b', fileId: 'h2', verified: true);
+      await tracker.save();
+
+      expect(await tracker.verifiedAssetIds, {'a', 'b'});
+      final decoded = jsonDecode(lastWritten!) as Map<String, dynamic>;
+      expect((decoded['a'] as Map)['v'], true);
+      expect((decoded['b'] as Map)['v'], true);
+    });
+
+    test('verified defaults to false (fail-closed)', () async {
+      await tracker.markUploaded('a', sizeBytes: 10, fileId: 'h1');
+      await tracker.markLinked('b', fileId: 'h2');
+
+      expect(await tracker.verifiedAssetIds, isEmpty);
+      expect(await tracker.unverifiedAssetIdsWithFileId, {'a', 'b'});
+    });
+
+    test('trashing excludes records from active/verified views and restore',
+        () async {
+      await tracker.markUploaded(
+        'a',
+        sizeBytes: 10,
+        fileId: 'h1',
+        verified: true,
+      );
+      await tracker.markUploaded(
+        'b',
+        sizeBytes: 20,
+        fileId: 'h2',
+        verified: true,
+      );
+      await tracker.save();
+
+      final trashed = await tracker.markTrashedByFileIds(['h1', 'missing']);
+      expect(trashed, 1);
+      expect(await tracker.verifiedAssetIds, {'b'});
+      expect(await tracker.uploadedAssetIds, {'b'});
+      expect(await tracker.uploadedFileIdsByAssetId, {'b': 'h2'});
+      expect(await tracker.unverifiedAssetIdsWithFileId, isEmpty);
+      final decoded = jsonDecode(lastWritten!) as Map<String, dynamic>;
+      expect((decoded['a'] as Map)['tr'], true);
+      expect((decoded['a'] as Map).containsKey('v'), isFalse);
+
+      final restored = await tracker.markRestoredByFileIds(['h1', 'missing']);
+      expect(restored, 1);
+      expect(await tracker.verifiedAssetIds, {'a', 'b'});
+      expect(await tracker.uploadedAssetIds, {'a', 'b'});
+      expect(await tracker.uploadedFileIdsByAssetId, {'a': 'h1', 'b': 'h2'});
+    });
+
+    test('downgradeAllVerified clears verified flags for target switch',
+        () async {
+      await tracker.markUploaded(
+        'a',
+        sizeBytes: 1,
+        fileId: 'h1',
+        verified: true,
+      );
+      await tracker.markUploaded(
+        'b',
+        sizeBytes: 2,
+        fileId: 'h2',
+        verified: true,
+      );
+      await tracker.markTrashedByFileIds(['h2']);
+
+      final changed = await tracker.downgradeAllVerified();
+
+      expect(changed, 1);
+      expect(await tracker.verifiedAssetIds, isEmpty);
+      expect(await tracker.unverifiedAssetIdsWithFileId, {'a'});
+      expect(await tracker.uploadedAssetIds, {'a'});
+      // Trashed flag survives so b stays out of active/releasable views.
+      expect(await tracker.uploadedFileIdsByAssetId, {'a': 'h1'});
+    });
+
+    test('re-uploading a trashed record clears the trash flag', () async {
+      await tracker.markUploaded(
+        'a',
+        sizeBytes: 1,
+        fileId: 'h1',
+        verified: true,
+      );
+      await tracker.markTrashedByFileIds(['h1']);
+
+      await tracker.markUploaded(
+        'a',
+        sizeBytes: 1,
+        fileId: 'h1',
+        verified: true,
+      );
+
+      expect(await tracker.verifiedAssetIds, {'a'});
+      expect(await tracker.uploadedAssetIds, {'a'});
+    });
+
+    test('legacy records without v are excluded from verified ids', () async {
+      when(() => storage.read(key: 'upload_records')).thenAnswer(
+        (_) async => jsonEncode({
+          'legacy': {'t': 1, 's': 2, 'f': 'h1'},
+          'verified': {'t': 1, 's': 2, 'f': 'h2', 'v': true},
+        }),
+      );
+
+      expect(await tracker.uploadedAssetIds, {'legacy', 'verified'});
+      expect(await tracker.verifiedAssetIds, {'verified'});
+    });
+
+    test('unverified records can be recorded explicitly', () async {
+      await tracker.markUploaded('a', sizeBytes: 1, verified: false);
+
+      expect(await tracker.uploadedAssetIds, {'a'});
+      expect(await tracker.verifiedAssetIds, isEmpty);
+    });
+
+    test('attachFileIds preserves the verified flag', () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      when(() => storage.read(key: 'upload_records')).thenAnswer(
+        (_) async => jsonEncode({
+          'legacy': {'t': now, 's': 2},
+          'verified': {'t': now, 's': 2, 'v': true},
+        }),
+      );
+
+      final changed = await tracker.attachFileIds({
+        'legacy': 'h1',
+        'verified': 'h2',
+      });
+
+      expect(changed, isTrue);
+      expect(await tracker.verifiedAssetIds, {'verified'});
+    });
+  });
+
   group('links and deletion', () {
     test('attachFileIds backfills without changing timestamp or size',
         () async {
@@ -162,6 +304,22 @@ void main() {
 
       final decoded = jsonDecode(lastWritten!) as Map<String, dynamic>;
       expect(decoded['a'], {'t': old, 's': 7, 'f': 'h1'});
+    });
+
+    test('markLinked preserves an existing timestamp and size when verified',
+        () async {
+      final old = DateTime.now().millisecondsSinceEpoch - 5000;
+      when(() => storage.read(key: 'upload_records')).thenAnswer(
+        (_) async => jsonEncode({
+          'a': {'t': old, 's': 7},
+        }),
+      );
+
+      await tracker.markLinked('a', fileId: 'h1', verified: true);
+      await tracker.save();
+
+      final decoded = jsonDecode(lastWritten!) as Map<String, dynamic>;
+      expect(decoded['a'], {'t': old, 's': 7, 'f': 'h1', 'v': true});
     });
 
     test('removeByFileIds drops matching records and saves', () async {

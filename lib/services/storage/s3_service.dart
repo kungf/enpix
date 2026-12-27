@@ -48,6 +48,11 @@ class S3Service {
   String? _pathPrefix;
   String? _deviceId;
   List<String> _legacyDeviceIds = const <String>[];
+  DateTime? _lastServerTime;
+
+  /// Server `Date` header observed on the most recent LIST response, in UTC.
+  /// Callers use it instead of the device clock for retention decisions.
+  DateTime? get lastServerTime => _lastServerTime;
 
   void configure(
     StorageConfig config, {
@@ -345,6 +350,77 @@ class S3Service {
       );
     } catch (e) {
       throw StorageException(message: 'PUT failed: $key — $e', cause: e);
+    }
+  }
+
+  /// Server-side copy of [sourceKey] to [destinationKey], preserving metadata
+  /// (including encrypted metadata and DEK headers).
+  Future<void> copyObject(String sourceKey, String destinationKey) async {
+    _ensureConfigured();
+    _log.info('COPY $sourceKey -> $destinationKey');
+    try {
+      final path = _objectPath(destinationKey);
+      final empty = Uint8List(0);
+      final sha = sha256.convert(empty).toString();
+      final encodedBucket = S3Signer.uriEncode(_config!.bucketName);
+      final encodedSourceKey =
+          sourceKey.split('/').map(S3Signer.uriEncode).join('/');
+      final headers = <String, String>{
+        'x-amz-copy-source': '/$encodedBucket/$encodedSourceKey',
+        'x-amz-metadata-directive': 'COPY',
+        'Content-Length': '0',
+        'x-amz-content-sha256': sha,
+      };
+      final response = await _dio.put(
+        _requestUrl(path),
+        data: Stream.value(empty),
+        options: _signedOptions(
+          'PUT',
+          path,
+          headers: headers,
+          payloadHash: sha,
+        ),
+      );
+      _verifyCopyResponse(response.data);
+    } on StorageException {
+      rethrow;
+    } catch (e) {
+      throw StorageException(
+        message: 'COPY failed: $sourceKey -> $destinationKey — $e',
+        cause: e,
+      );
+    }
+  }
+
+  /// CopyObject may return HTTP 200 with an embedded `<Error>` document for
+  /// failures that happen after the response starts. A success response must
+  /// contain `<CopyObjectResult>`.
+  static void _verifyCopyResponse(Object? data) {
+    final body = data is String ? data : (data?.toString() ?? '');
+    if (body.trim().isEmpty) {
+      throw const StorageException(message: 'COPY failed: empty response body');
+    }
+    final XmlDocument doc;
+    try {
+      doc = XmlDocument.parse(body);
+    } on XmlParserException catch (e) {
+      throw StorageException(
+        message: 'COPY failed: malformed XML response',
+        cause: e,
+      );
+    }
+    final error = doc.getElement('Error');
+    if (error != null) {
+      final code = error.getElement('Code')?.innerText ?? 'Error';
+      final message = error.getElement('Message')?.innerText ?? '';
+      throw StorageException(
+        message: 'COPY failed: $code${message.isEmpty ? '' : ' — $message'}',
+      );
+    }
+    if (doc.getElement('CopyObjectResult') == null) {
+      throw const StorageException(
+        message: 'COPY failed: missing CopyObjectResult',
+      );
     }
   }
 
@@ -670,6 +746,14 @@ class S3Service {
           _requestUrl(path, query),
           options: _signedOptions('GET', path, query: query),
         );
+        final dateHeader = r.headers.value('date');
+        if (dateHeader != null) {
+          try {
+            _lastServerTime = HttpDate.parse(dateHeader).toUtc();
+          } on HttpException {
+            // Ignore malformed server Date; retention falls back to local time.
+          }
+        }
         final body = r.data is String ? r.data as String : r.data.toString();
         final doc = XmlDocument.parse(body);
 

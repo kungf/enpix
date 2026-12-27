@@ -9,6 +9,7 @@ import 'package:enpix/core/errors/storage_exception.dart';
 import 'package:enpix/core/theme/app_spacing.dart';
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/presentation/screens/cloud_gallery/widgets/cloud_media_opener.dart';
+import 'package:enpix/presentation/screens/local_gallery/widgets/local_delete_confirm.dart';
 import 'package:enpix/presentation/screens/local_gallery/widgets/timeline_photo_tile.dart';
 import 'package:enpix/presentation/screens/local_gallery/widgets/unified_timeline_slivers.dart';
 import 'package:enpix/presentation/screens/settings/dialogs/unlock_and_reset_dialogs.dart';
@@ -86,10 +87,12 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
   // ── Selection ──
   final Set<String> _selected = {};
   bool _selectionMode = false;
+  bool _deletingLocal = false;
 
   // ── Filter ──
   String _filter = 'all';
   final Set<String> _uploadedIds = {};
+  final Set<String> _verifiedIds = {};
   final Map<String, String> _linkedFileIdByAssetId = {};
   bool _refreshingLocal = false;
   bool _scanningLocalIds = false;
@@ -137,6 +140,10 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     ref.listenManual(timelineRefreshTickProvider, (prev, next) {
       if (prev == next) return;
       unawaited(_refreshTimelineState());
+    });
+    ref.listenManual(localLibraryRefreshTickProvider, (prev, next) {
+      if (prev == next) return;
+      if (widget.isActive) unawaited(_refreshAll());
     });
   }
 
@@ -248,12 +255,17 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
   Future<void> _loadUploadedIds() async {
     if (!ref.read(credentialServiceProvider).isSessionActive) return;
     try {
-      final ids = await ref.read(uploadTrackerProvider).uploadedAssetIds;
+      final tracker = ref.read(uploadTrackerProvider);
+      final ids = await tracker.uploadedAssetIds;
+      final verified = await tracker.verifiedAssetIds;
       if (mounted) {
         setState(() {
           _uploadedIds
             ..clear()
             ..addAll(ids);
+          _verifiedIds
+            ..clear()
+            ..addAll(verified);
           _uploadedVersion++;
         });
       }
@@ -315,6 +327,7 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     if (!mounted) return;
     setState(() {
       _uploadedIds.clear();
+      _verifiedIds.clear();
       _linkedFileIdByAssetId.clear();
       _uploadedVersion++;
       _linksVersion++;
@@ -584,6 +597,58 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
     if (!mounted || !await _configureS3()) return;
     await ref.read(backupManagerProvider.notifier).start(selectedAssets);
     await Future.wait([_loadUploadedIds(), _loadTimelineLinks()]);
+  }
+
+  /// Explicit local deletion from selection mode — always confirms first and
+  /// warns when some selected items lack a verified backup.
+  Future<void> _confirmDeleteLocal() async {
+    if (_deletingLocal) return;
+    final selected = Set<String>.of(_selected);
+    if (selected.isEmpty) return;
+    final unverified =
+        selected.where((id) => !_verifiedIds.contains(id)).length;
+    final confirmed = await showLocalDeleteConfirmDialog(
+      context,
+      count: selected.length,
+      unverifiedCount: unverified,
+    );
+    if (!confirmed || !mounted) return;
+    final service = ref.read(spaceReleaseServiceProvider);
+    final timelineTick = ref.read(timelineRefreshTickProvider.notifier);
+    final libraryTick = ref.read(localLibraryRefreshTickProvider.notifier);
+    final messenger = ScaffoldMessenger.of(context);
+    final red = context.colors.brandRed;
+    final orange = context.colors.brandOrange;
+    setState(() => _deletingLocal = true);
+    try {
+      final deleted = await service.deleteLocalAssets(selected);
+      timelineTick.state++;
+      libraryTick.state++;
+      if (!mounted) return;
+      if (deleted.isNotEmpty) _exitSelection();
+      final remaining = selected.length - deleted.length;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            remaining > 0
+                ? '已删除 ${deleted.length} 张，$remaining 张未删除'
+                : '已删除 ${deleted.length} 张本地照片',
+          ),
+          backgroundColor: remaining > 0 ? orange : null,
+        ),
+      );
+    } on Exception catch (e) {
+      _log.warning('Local delete failed: $e');
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: const Text('删除失败，请稍后重试'),
+          backgroundColor: red,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _deletingLocal = false);
+    }
   }
 
   void _showBackupProgress() {
@@ -878,6 +943,8 @@ class _LocalGalleryScreenState extends ConsumerState<LocalGalleryScreen>
               count: _selected.length,
               onUpload: _uploadSelected,
               onCancel: _exitSelection,
+              onDelete: _confirmDeleteLocal,
+              isWorking: _deletingLocal,
             )
           : null,
     );
