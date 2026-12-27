@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,7 +8,6 @@ import '../../core/constants/app_constants.dart';
 import '../../core/utils/format_bytes.dart';
 import '../crypto/credential_service.dart';
 import '../crypto/crypto_service.dart';
-import '../crypto/media_key_envelope.dart';
 import '../device_service.dart';
 import '../network/network_guard.dart';
 import '../settings/upload_settings.dart';
@@ -17,6 +15,8 @@ import '../storage/s3_service.dart';
 import '../cache/thumbnail_record.dart';
 import '../cache/thumbnail_store.dart';
 import 'asset_thumbnail_provider.dart';
+import 'backup_asset_result.dart';
+import 'backup_error_reporter.dart';
 import 'media_formats.dart';
 import 'upload_service.dart';
 import 'upload_tracker.dart';
@@ -44,6 +44,7 @@ class BackupManager extends StateNotifier<BackupTask> {
   bool _cancelled = false;
   Completer<void>? _activeRun;
   Future<void> _videoQueue = Future<void>.value();
+  final Map<String, AssetEntity> _failedAssets = {};
 
   static UploadSettings _defaultSettings() => const UploadSettings();
 
@@ -107,7 +108,7 @@ class BackupManager extends StateNotifier<BackupTask> {
   }
 
   Future<void> _trackRun(Future<void> Function() body) async {
-    if (state.isRunning) {
+    if (state.isRunning || _activeRun != null) {
       _log.warning('Backup already running, ignoring');
       return;
     }
@@ -142,6 +143,45 @@ class BackupManager extends StateNotifier<BackupTask> {
   /// [reportErrors] action from the user sends diagnostics.
   Future<void> startFull() => _trackRun(() => _startFull(force: false));
 
+  /// Retries only the assets that failed in the last run.
+  Future<void> retryFailed() async {
+    if (state.isRunning || _activeRun != null) return;
+    final failedAssets = _failedAssets.values.toList(growable: false);
+    if (failedAssets.isEmpty) return;
+    try {
+      await _trackRun(() => _retryFailedAssets(failedAssets));
+    } on Exception catch (e) {
+      _log.severe('Retry failed: ${e.runtimeType}');
+      state = state.copyWith(
+        status: BackupStatus.stopped,
+        completedAt: _now(),
+        currentFileName: null,
+        errors: [...state.errors, '重试失败，请稍后再试'],
+      );
+    }
+  }
+
+  Future<void> _retryFailedAssets(List<AssetEntity> assets) async {
+    if (!_hasActiveSession) {
+      _log.warning('Session not active — retry aborted');
+      state = state.copyWith(
+        status: BackupStatus.stopped,
+        completedAt: DateTime.now(),
+        currentFileName: null,
+      );
+      return;
+    }
+    _cancelled = false;
+    state = BackupTask(
+      status: BackupStatus.running,
+      totalCount: assets.length,
+      startedAt: _now(),
+    );
+    await _configureS3DeviceIds();
+    if (_cancelled) return;
+    await _doBackup(assets);
+  }
+
   Future<void> _startFull({required bool force}) async {
     if (state.isRunning) {
       _log.warning('Backup already running, ignoring');
@@ -159,6 +199,7 @@ class BackupManager extends StateNotifier<BackupTask> {
     }
 
     _cancelled = false;
+    _failedAssets.clear();
 
     state = BackupTask(
       status: BackupStatus.running,
@@ -237,9 +278,16 @@ class BackupManager extends StateNotifier<BackupTask> {
     }
 
     _cancelled = false;
+    _failedAssets.clear();
+    state = BackupTask(
+      status: BackupStatus.running,
+      totalCount: assets.length,
+      startedAt: _now(),
+    );
 
     // Ensure current + legacy device IDs are set for key generation/dedupe.
     await _configureS3DeviceIds();
+    if (_cancelled) return;
 
     // Pre-filter: remove age-excluded assets, then keep un-uploaded or
     // legacy link-backfill candidates.
@@ -250,14 +298,15 @@ class BackupManager extends StateNotifier<BackupTask> {
         if (settings.allowsCreationDate(asset.createDateTime, now: now)) asset,
     ];
     final pending = await _selectPending(eligible, force: false);
+    if (_cancelled) return;
 
     await _doBackup(pending);
   }
 
   /// Core backup loop.
   Future<void> _doBackup(List<AssetEntity> pending) async {
-    if (!_hasActiveSession) {
-      _log.warning('Session not active — backup aborted');
+    if (!_hasActiveSession || _cancelled) {
+      _log.warning('Session not active or cancelled — backup aborted');
       state = state.copyWith(
         status: BackupStatus.stopped,
         completedAt: DateTime.now(),
@@ -299,9 +348,12 @@ class BackupManager extends StateNotifier<BackupTask> {
         batch.map((asset) => _processAsset(asset)),
       );
 
-      for (final r in results) {
+      for (var j = 0; j < results.length; j++) {
+        final r = results[j];
         if (r == null || _cancelled) break; // cancelled
+        final asset = batch[j];
         if (r.success) {
+          _failedAssets.remove(asset.id);
           if (r.remoteExists) {
             await _tracker.markLinked(
               r.assetId,
@@ -322,6 +374,7 @@ class BackupManager extends StateNotifier<BackupTask> {
           }
         } else {
           failed++;
+          _failedAssets[asset.id] = asset;
           final err = r.error;
           if (err != null) errors.add(err);
         }
@@ -389,78 +442,16 @@ class BackupManager extends StateNotifier<BackupTask> {
     final completed = state.completedCount;
     final failed = state.failedCount;
     final skipped = state.skippedCount;
-    await _uploadErrorReport(errors, completed, failed, skipped);
-  }
-
-  /// Uploads an encrypted error report to the S3 debug directory.
-  ///
-  /// The report is encrypted with a random DEK wrapped under the Master Key;
-  /// no plaintext metadata or filename hash is written. Only the user holding
-  /// the Master Key can decrypt it. Throws on failure — callers handle errors.
-  Future<void> _uploadErrorReport(
-    List<String> errors,
-    int completed,
-    int failed,
-    int skipped,
-  ) async {
-    if (!_s3.isConfigured) {
-      throw StateError('S3 未配置，无法上传错误报告');
-    }
-    final sessionKey = _credService.sessionMasterKey;
-    if (sessionKey == null || !_credService.isSessionActive) {
-      throw StateError('会话已锁定，请先解锁');
-    }
-    // Snapshot the live session buffer — SessionLock zeroes it in place on
-    // endSession() while this upload awaits crypto.
-    final masterKey = Uint8List.fromList(sessionKey);
-    try {
-      final now = DateTime.now();
-      final ts =
-          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}'
-          '_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}'
-          '_${now.millisecond.toString().padLeft(3, '0')}';
-      final fileName = 'backup_errors_$ts.enc';
-      final key = _s3.makeDebugKey(fileName);
-
-      _log.info('Uploading encrypted error report to: $key');
-
-      final report = {
-        'v': 1,
-        'timestamp': now.toIso8601String(),
-        'completed': completed,
-        'failed': failed,
-        'skipped': skipped,
-        'errors': errors,
-      };
-      final reportBytes = Uint8List.fromList(utf8.encode(jsonEncode(report)));
-      try {
-        final dek = _crypto.generateDek();
-        final Uint8List encrypted;
-        final Uint8List wrappedDek;
-        try {
-          encrypted = await _crypto.encrypt(
-            reportBytes,
-            dek,
-            _crypto.generateNonce(),
-          );
-          wrappedDek = await wrapMediaDek(_crypto, dek, masterKey);
-        } finally {
-          _crypto.secureFree(dek);
-        }
-
-        await _s3.putObject(
-          key,
-          encrypted,
-          metadata: {'dek': CryptoService.b64Encode(wrappedDek)},
-          contentType: 'application/octet-stream',
-        );
-        _log.info('Encrypted error report uploaded successfully: $key');
-      } finally {
-        _crypto.secureFree(reportBytes);
-      }
-    } finally {
-      _crypto.secureFree(masterKey);
-    }
+    await BackupErrorReporter(
+      s3: _s3,
+      credService: _credService,
+      crypto: _crypto,
+    ).upload(
+      errors: errors,
+      completed: completed,
+      failed: failed,
+      skipped: skipped,
+    );
   }
 
   /// Stop the current backup.
@@ -493,10 +484,11 @@ class BackupManager extends StateNotifier<BackupTask> {
   /// Reset to idle state.
   void reset() {
     if (state.isRunning) return;
+    _failedAssets.clear();
     state = BackupTask(startedAt: DateTime.now());
   }
 
-  Future<void> _cacheThumbnail(_AssetResult r) async {
+  Future<void> _cacheThumbnail(AssetResult r) async {
     final thumbData = r.thumbData;
     if (thumbData == null) return;
     final fileHash = r.fileHash;
@@ -530,7 +522,7 @@ class BackupManager extends StateNotifier<BackupTask> {
   ///
   /// Photos run concurrently; videos are serialized so at most one
   /// plaintext+encrypted video buffer is live at a time.
-  Future<_AssetResult?> _processAsset(AssetEntity asset) async {
+  Future<AssetResult?> _processAsset(AssetEntity asset) async {
     if (_cancelled) return null;
     if (!_hasActiveSession) {
       _cancelled = true;
@@ -542,8 +534,8 @@ class BackupManager extends StateNotifier<BackupTask> {
     return _processAssetBody(asset);
   }
 
-  Future<_AssetResult?> _enqueueVideo(
-    Future<_AssetResult?> Function() action,
+  Future<AssetResult?> _enqueueVideo(
+    Future<AssetResult?> Function() action,
   ) {
     final run = _videoQueue.then((_) => action());
     _videoQueue = run.then<void>(
@@ -553,7 +545,7 @@ class BackupManager extends StateNotifier<BackupTask> {
     return run;
   }
 
-  Future<_AssetResult?> _processAssetBody(AssetEntity asset) async {
+  Future<AssetResult?> _processAssetBody(AssetEntity asset) async {
     if (_cancelled) return null;
     if (!_hasActiveSession) {
       _cancelled = true;
@@ -591,7 +583,7 @@ class BackupManager extends StateNotifier<BackupTask> {
     } else if (isVideo && !isLocal) {
       // Never pull an iCloud video into RAM without knowing its size.
       _log.warning('iCloud video size unknown, skipping: $fileName');
-      return _AssetResult(
+      return AssetResult(
         assetId: asset.id,
         fileName: fileName,
         success: false,
@@ -614,7 +606,7 @@ class BackupManager extends StateNotifier<BackupTask> {
           : await asset.originBytes;
     } on Exception catch (e, st) {
       _log.severe('File read failed: $fileName', e, st);
-      return _AssetResult(
+      return AssetResult(
         assetId: asset.id,
         fileName: fileName,
         success: false,
@@ -625,7 +617,7 @@ class BackupManager extends StateNotifier<BackupTask> {
 
     if (plaintext == null) {
       _log.warning('File missing: $fileName');
-      return _AssetResult(
+      return AssetResult(
         assetId: asset.id,
         fileName: fileName,
         success: false,
@@ -656,7 +648,7 @@ class BackupManager extends StateNotifier<BackupTask> {
         _log.warning('Native preview failed for $fileName: $e');
       }
       if (previewBytes == null || previewBytes.isEmpty) {
-        return _AssetResult(
+        return AssetResult(
           assetId: asset.id,
           fileName: fileName,
           success: false,
@@ -695,7 +687,7 @@ class BackupManager extends StateNotifier<BackupTask> {
       if (result.success) {
         _log.info('Upload ${result.remoteExists ? "skip" : "ok"}: $fileName '
             '${plaintext.length}B read=${readMs}ms upload=${uploadMs}ms');
-        return _AssetResult(
+        return AssetResult(
           assetId: asset.id,
           fileName: fileName,
           success: true,
@@ -711,7 +703,7 @@ class BackupManager extends StateNotifier<BackupTask> {
           isVideo: isVideo,
         );
       }
-      return _AssetResult(
+      return AssetResult(
         assetId: asset.id,
         fileName: fileName,
         success: false,
@@ -722,7 +714,7 @@ class BackupManager extends StateNotifier<BackupTask> {
       return null;
     } on Exception catch (e, st) {
       _log.severe('Upload exception: $fileName — $e', e, st);
-      return _AssetResult(
+      return AssetResult(
         assetId: asset.id,
         fileName: fileName,
         success: false,
@@ -755,7 +747,7 @@ class BackupManager extends StateNotifier<BackupTask> {
     }
   }
 
-  _AssetResult _tooLarge(
+  AssetResult _tooLarge(
     String assetId,
     String fileName, {
     required bool isVideo,
@@ -763,45 +755,11 @@ class BackupManager extends StateNotifier<BackupTask> {
     final limit = formatBytes(_maxInMemoryUploadBytes);
     final error =
         isVideo ? '视频文件过大（超过 $limit），暂不支持自动上传' : '文件过大（超过 $limit），暂不支持自动上传';
-    return _AssetResult(
+    return AssetResult(
       assetId: assetId,
       fileName: fileName,
       success: false,
       error: error,
     );
   }
-}
-
-class _AssetResult {
-  final String assetId;
-  final String fileName;
-  final bool success;
-  final bool remoteExists;
-  final int size;
-  final Uint8List? thumbData;
-  final String? thumbnailKey;
-  final String? error;
-  final String? fileHash;
-  final DateTime? createdAt;
-  final DateTime? uploadedAt;
-  final String? mimeType;
-  final int? originalSize;
-  final bool isVideo;
-
-  const _AssetResult({
-    required this.assetId,
-    required this.fileName,
-    required this.success,
-    this.remoteExists = false,
-    this.size = 0,
-    this.thumbData,
-    this.thumbnailKey,
-    this.error,
-    this.fileHash,
-    this.createdAt,
-    this.uploadedAt,
-    this.mimeType,
-    this.originalSize,
-    this.isVideo = false,
-  });
 }

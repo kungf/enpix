@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -85,7 +86,13 @@ class S3Service {
   /// identically on retry, and non-HTTP errors (crypto, config).
   static bool isRetryable(Object error) {
     Object? e = error;
+    if (e is DioException) {
+      final status = e.response?.statusCode;
+      if (status == null) return true; // no response — network-level failure
+      return status == 429 || status >= 500;
+    }
     if (e is StorageException) e = e.cause;
+    if (e is IOException || e is TimeoutException) return true;
     if (e is! DioException) return false;
     final status = e.response?.statusCode;
     if (status == null) return true; // no response — network-level failure
@@ -327,6 +334,30 @@ class S3Service {
       signed.responseType = ResponseType.bytes;
       final r = await _dio.get(path, options: signed);
       return Uint8List.fromList(r.data is List<int> ? r.data as List<int> : []);
+    } catch (e) {
+      throw StorageException(message: 'GET failed: $key — $e', cause: e);
+    }
+  }
+
+  /// Opens a streaming GET response for [key].
+  ///
+  /// Callers consume the stream once; used to hash large objects during
+  /// upload verification without buffering the whole body in memory.
+  Future<Stream<List<int>>> openObjectStream(String key) async {
+    _ensureConfigured();
+    try {
+      final path = '/${_config!.bucketName}/$key';
+      final signed = _signedOptions('GET', path);
+      signed.responseType = ResponseType.stream;
+      final r = await _dio.get<ResponseBody>(path, options: signed);
+      final body = r.data;
+      if (body == null) return const Stream<List<int>>.empty();
+      return body.stream.handleError((Object error, StackTrace stackTrace) {
+        throw StorageException(
+          message: 'GET stream failed: $key',
+          cause: error,
+        );
+      });
     } catch (e) {
       throw StorageException(message: 'GET failed: $key — $e', cause: e);
     }

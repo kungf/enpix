@@ -189,4 +189,34 @@ void main() {
       expect(req.headers['Authorization'], startsWith('AWS4-HMAC-SHA256'));
     });
   });
+
+  group('openObjectStream', () {
+    test('GETs object and streams its raw bytes', () async {
+      adapter.queueResponse(
+        const ScriptedResponse(
+          200,
+          bodyBytes: [0, 1, 2, 255, 10, 13],
+          headers: {'content-length': '6'},
+        ),
+      );
+
+      final stream = await s3.openObjectStream('dev/files/a.enc');
+      final collected = <int>[];
+      await for (final chunk in stream) {
+        collected.addAll(chunk);
+      }
+
+      expect(collected, [0, 1, 2, 255, 10, 13]);
+      expect(adapter.requests.single.method, 'GET');
+    });
+
+    test('wraps HTTP error in StorageException', () async {
+      adapter.queueResponse(const ScriptedResponse(500));
+
+      await expectLater(
+        s3.openObjectStream('dev/files/a.enc'),
+        throwsA(isA<StorageException>()),
+      );
+    });
+  });
 }

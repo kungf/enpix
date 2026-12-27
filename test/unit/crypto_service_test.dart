@@ -154,6 +154,40 @@ void main() {
 
       expect(h1, isNot(equals(h2)));
     });
+
+    test('streaming hash matches one-shot hash across chunks', () async {
+      final chunks = [
+        Uint8List.fromList(utf8.encode('hello ')),
+        Uint8List.fromList(utf8.encode('streamed ')),
+        Uint8List.fromList(utf8.encode('world')),
+      ];
+      final expected = await crypto.hash(
+        Uint8List.fromList([...chunks[0], ...chunks[1], ...chunks[2]]),
+      );
+
+      final streamed = await crypto.hashStream(Stream.fromIterable(chunks));
+
+      expect(streamed, equals(expected));
+    });
+
+    test('streaming hash of an empty stream matches one-shot hash', () async {
+      final expected = await crypto.hash(Uint8List(0));
+
+      final streamed = await crypto.hashStream(const Stream.empty());
+
+      expect(streamed, equals(expected));
+    });
+
+    test('streaming hash propagates stream errors', () async {
+      final failing = Stream<List<int>>.fromFuture(
+        Future.error(Exception('connection reset')),
+      );
+
+      await expectLater(
+        crypto.hashStream(failing),
+        throwsA(isA<Exception>()),
+      );
+    });
   });
 
   group('Security properties', () {

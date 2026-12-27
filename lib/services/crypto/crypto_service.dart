@@ -148,6 +148,21 @@ class CryptoService {
     return Uint8List.fromList(r.bytes);
   }
 
+  /// Incrementally hashes [stream] with BLAKE2b without buffering the whole
+  /// payload — used to verify large uploaded objects during readback.
+  Future<Uint8List> hashStream(Stream<List<int>> stream) async {
+    final sink = _blake2b.newHashSink();
+    try {
+      await for (final chunk in stream) {
+        sink.add(chunk);
+      }
+    } finally {
+      sink.close();
+    }
+    final digest = await sink.hash();
+    return Uint8List.fromList(digest.bytes);
+  }
+
   /// Zero the buffer contents. Note: Dart's GC may have copied the [Uint8List]
   /// to a new heap location, so the original sensitive bytes could persist in
   /// freed memory. This is a known Dart/Flutter limitation — there is no

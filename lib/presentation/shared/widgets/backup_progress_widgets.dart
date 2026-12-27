@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:enpix/core/theme/context_ext.dart';
 import 'package:enpix/core/theme/app_spacing.dart';
@@ -115,14 +117,18 @@ class BandwidthInfo extends StatelessWidget {
       );
 }
 
-/// Progress action row — error badge + stop button.
+/// Progress action row — error badge, retry-failed action, and stop button.
 class ProgressActions extends StatelessWidget {
   final BackupTask task;
   final BackupManager manager;
   const ProgressActions({super.key, required this.task, required this.manager});
 
   @override
-  Widget build(BuildContext context) => Row(
+  Widget build(BuildContext context) => Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: AppSpacing.sm,
+        runSpacing: AppSpacing.xs,
         children: [
           if (task.failedCount > 0)
             Container(
@@ -153,7 +159,12 @@ class ProgressActions extends StatelessWidget {
                 ],
               ),
             ),
-          const Spacer(),
+          if (task.failedCount > 0 && !task.isRunning)
+            TextButton.icon(
+              onPressed: () => unawaited(manager.retryFailed()),
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('重试失败项'),
+            ),
           TextButton.icon(
             onPressed: () {
               manager.stop();

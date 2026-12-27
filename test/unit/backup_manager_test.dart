@@ -67,6 +67,7 @@ class _FakeUploadService extends UploadService {
   _FakeUploadService() : super(CryptoService(), S3Service());
 
   final List<String> uploadedFileNames = <String>[];
+  final Set<String> failOnceFileNames = <String>{};
   UploadResult result = UploadResult.success('key', 'hash-1', 3);
   Uint8List? lastThumbnailBytes;
   Uint8List? lastPreviewBytes;
@@ -74,6 +75,8 @@ class _FakeUploadService extends UploadService {
   bool lastIsVideo = false;
   String? lastMimeType;
   int uploadCalls = 0;
+  Completer<void>? gate;
+  Completer<void>? gateStarted;
 
   @override
   Future<UploadResult> upload({
@@ -89,11 +92,19 @@ class _FakeUploadService extends UploadService {
   }) async {
     uploadCalls++;
     uploadedFileNames.add(fileName);
+    final pendingGate = gate;
+    if (pendingGate != null) {
+      gateStarted?.complete();
+      await pendingGate.future;
+    }
     lastThumbnailBytes = thumbnailBytes;
     lastPreviewBytes = previewBytes;
     lastPlaintext = plaintext;
     lastIsVideo = isVideo;
     lastMimeType = mimeType;
+    if (failOnceFileNames.remove(fileName)) {
+      return UploadResult.error('上传校验失败: $fileName');
+    }
     return result;
   }
 
@@ -309,6 +320,171 @@ void main() {
         ),
       ).called(1);
       verify(() => tracker.save()).called(1);
+    });
+
+    test('failed verification does not mark the asset as uploaded', () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      uploader.failOnceFileNames.add('photo.jpg');
+
+      await uploadManager.start([asset]);
+
+      expect(uploadManager.state.failedCount, 1);
+      expect(uploadManager.state.errors.single, contains('校验'));
+      verifyNever(
+        () => tracker.markUploaded(
+          any(),
+          sizeBytes: any(named: 'sizeBytes'),
+          fileId: any(named: 'fileId'),
+        ),
+      );
+      verifyNever(
+        () => tracker.markLinked(
+          any(),
+          fileId: any(named: 'fileId'),
+          sizeBytes: any(named: 'sizeBytes'),
+        ),
+      );
+    });
+
+    test('retryFailed retries only failed assets and succeeds', () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      final secondAsset = _MockAsset();
+      when(() => secondAsset.id).thenReturn('asset-2');
+      when(() => secondAsset.title).thenReturn('bad.jpg');
+      when(() => secondAsset.createDateTime).thenReturn(DateTime(2026, 3, 10));
+      when(() => secondAsset.isLocallyAvailable())
+          .thenAnswer((_) async => true);
+      when(() => secondAsset.originBytes)
+          .thenAnswer((_) async => Uint8List.fromList([4, 5, 6]));
+      when(() => secondAsset.mimeType).thenReturn('image/jpeg');
+      when(() => secondAsset.type).thenReturn(AssetType.image);
+      when(() => secondAsset.originFile).thenAnswer((_) async => null);
+      when(
+        () => secondAsset.thumbnailDataWithSize(
+          any(),
+          format: any(named: 'format'),
+          quality: any(named: 'quality'),
+        ),
+      ).thenAnswer((_) async => null);
+      when(() => secondAsset.titleAsync)
+          .thenAnswer((_) async => secondAsset.title ?? '');
+      when(() => secondAsset.mimeTypeAsync)
+          .thenAnswer((_) async => secondAsset.mimeType);
+      uploader.failOnceFileNames.add('bad.jpg');
+
+      await uploadManager.start([asset, secondAsset]);
+
+      expect(uploadManager.state.failedCount, 1);
+      verify(
+        () => tracker.markUploaded(
+          'asset-1',
+          sizeBytes: 3,
+          fileId: 'hash-1',
+        ),
+      ).called(1);
+      verifyNever(
+        () => tracker.markUploaded(
+          'asset-2',
+          sizeBytes: any(named: 'sizeBytes'),
+          fileId: any(named: 'fileId'),
+        ),
+      );
+
+      await uploadManager.retryFailed();
+
+      expect(uploader.uploadCalls, 3);
+      expect(uploader.uploadedFileNames.last, 'bad.jpg');
+      expect(uploadManager.state.failedCount, 0);
+      expect(uploadManager.state.errors, isEmpty);
+      verify(
+        () => tracker.markUploaded(
+          'asset-2',
+          sizeBytes: 3,
+          fileId: 'hash-1',
+        ),
+      ).called(1);
+    });
+
+    test('retryFailed is a no-op when nothing failed', () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+
+      await uploadManager.retryFailed();
+
+      expect(uploader.uploadCalls, 0);
+    });
+
+    test('retryFailed ignores a concurrent retry while one is running',
+        () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      uploader.failOnceFileNames.add('photo.jpg');
+      await uploadManager.start([asset]);
+      expect(uploadManager.state.failedCount, 1);
+      final baselineCalls = uploader.uploadCalls;
+      uploader.gate = Completer<void>();
+      uploader.gateStarted = Completer<void>();
+
+      final first = uploadManager.retryFailed();
+      await uploader.gateStarted!.future;
+      await uploadManager.retryFailed();
+      expect(uploader.uploadCalls, baselineCalls + 1);
+
+      uploader.gate!.complete();
+      await first;
+      expect(uploadManager.state.status, BackupStatus.completed);
+      expect(uploadManager.state.failedCount, 0);
+    });
+
+    test('stop during retry setup cancels before uploading', () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      uploader.failOnceFileNames.add('photo.jpg');
+      await uploadManager.start([asset]);
+      final baselineCalls = uploader.uploadCalls;
+      final deviceGate = Completer<String>();
+      when(() => device.getDevicePathId()).thenAnswer((_) => deviceGate.future);
+
+      final retry = uploadManager.retryFailed();
+      await pumpEventQueue();
+      uploadManager.stop();
+      deviceGate.complete('dev');
+      await retry;
+
+      expect(uploader.uploadCalls, baselineCalls);
+      expect(uploadManager.state.status, BackupStatus.stopped);
+    });
+
+    test('retryFailed catches setup errors and keeps failed assets retryable',
+        () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      uploader.failOnceFileNames.add('photo.jpg');
+      await uploadManager.start([asset]);
+      final baselineCalls = uploader.uploadCalls;
+      when(() => device.getDevicePathId())
+          .thenThrow(Exception('device failed'));
+
+      await uploadManager.retryFailed();
+
+      expect(uploader.uploadCalls, baselineCalls);
+      expect(uploadManager.state.status, BackupStatus.stopped);
+      expect(uploadManager.state.errors, contains('重试失败，请稍后再试'));
+
+      when(() => device.getDevicePathId()).thenAnswer((_) async => 'dev');
+      await uploadManager.retryFailed();
+      expect(uploader.uploadCalls, baselineCalls + 1);
+      expect(uploadManager.state.failedCount, 0);
+    });
+
+    test('retryFailed stops without uploading when session is locked',
+        () async {
+      cred.restoreWithMasterKey(Uint8List(32));
+      uploader.failOnceFileNames.add('photo.jpg');
+      await uploadManager.start([asset]);
+      final baselineCalls = uploader.uploadCalls;
+      cred.endSession();
+
+      await uploadManager.retryFailed();
+
+      expect(uploader.uploadCalls, baselineCalls);
+      expect(uploadManager.state.status, BackupStatus.stopped);
     });
 
     test('caches thumbnails using the returned legacy thumbnail key', () async {

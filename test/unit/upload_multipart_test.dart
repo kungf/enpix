@@ -34,7 +34,7 @@ void main() {
 
   setUp(() {
     masterKey = CryptoService().generateMasterKey();
-    adapter = FakeS3Adapter();
+    adapter = FakeS3Adapter()..captureObjects = true;
     final dio = Dio(BaseOptions(baseUrl: 'https://s3.example.com'));
     dio.httpClientAdapter = adapter;
     final s3 = S3Service(dio: dio);
@@ -97,9 +97,11 @@ void main() {
       expect(result.remoteExists, false);
       expect(result.size, 8 * mb + 41); // encrypted length
 
-      // Sequence: HEAD, initiate POST, part PUTs, complete POST, thumbnail.
-      expect(adapter.requests.length, 6);
-      final [head, init, part1, part2, complete, thumbPut] = adapter.requests;
+      // Sequence: HEAD, initiate POST, part PUTs, complete POST, thumbnail,
+      // then HEAD + readback GET verification for original and thumbnail.
+      expect(adapter.requests.length, 10);
+      final [head, init, part1, part2, complete, thumbPut] =
+          adapter.requests.sublist(0, 6);
       expect(head.method, 'HEAD');
 
       expect(init.method, 'POST');
@@ -151,7 +153,7 @@ void main() {
       final result = await runUpload(boundaryPlaintext);
 
       expect(result.success, true);
-      expect(adapter.requests.length, 3);
+      expect(adapter.requests.length, 7);
       final put = adapter.requests[1];
       expect(put.method, 'PUT');
       expect(put.uri.queryParameters, isEmpty);
@@ -255,6 +257,47 @@ void main() {
       final abort = adapter.requests.last;
       expect(abort.method, 'DELETE');
       expect(abort.uri.queryParameters, {'uploadId': 'uid-9'});
+    });
+
+    test('rejects a multipart upload whose completed object is corrupted',
+        () async {
+      adapter.queueResponse(const ScriptedResponse(404)); // HEAD
+      adapter.queueResponse(
+        const ScriptedResponse(200, body: xmlInitiate, headers: xmlHeaders),
+      );
+      adapter.queueResponse(
+        const ScriptedResponse(200, headers: {'etag': '"e1"'}),
+      );
+      adapter.queueResponse(
+        const ScriptedResponse(200, headers: {'etag': '"e2"'}),
+      );
+      adapter.queueResponse(
+        const ScriptedResponse(
+          200,
+          body: '<CompleteMultipartUploadResult/>',
+          headers: xmlHeaders,
+        ),
+      );
+      adapter.queueResponse(const ScriptedResponse(200)); // thumbnail PUT
+      adapter.onRequest = (request, objects) {
+        if (request.method == 'HEAD' &&
+            request.uri.path.endsWith('.enc') &&
+            !request.uri.path.endsWith('_thumb.enc')) {
+          final stored = objects[request.uri.path];
+          if (stored != null) stored.bytes[0] ^= 0xFF;
+        }
+      };
+
+      final result = await runUpload(bigPlaintext);
+
+      expect(result.success, false);
+      expect(result.error, contains('上传校验失败'));
+      // The corrupted original and its derived thumbnail are both cleaned up.
+      expect(adapter.objects, isEmpty);
+      expect(
+        adapter.requests.where((r) => r.method == 'GET').single.uri.path,
+        endsWith('.enc'),
+      );
     });
   });
 }
