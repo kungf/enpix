@@ -1,0 +1,577 @@
+openapi: 3.1.0
+info:
+  title: Enpix Media Protocol
+  version: 1.0.0
+  description: Enpix 托管云控制/媒体协议 v1（M0）
+servers:
+  - url: http://localhost:8080
+    description: 本地开发网关
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: 健康检查
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: ok }
+  /v1/auth/dev:
+    post:
+      security: []
+      summary: 开发登录（仅 ENPIX_ENV=dev）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+                name: { type: string }
+                device:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    platform: { type: string }
+      responses:
+        "200":
+          description: 已登录
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+  /v1/auth/refresh:
+    post:
+      security: []
+      summary: 刷新/轮换 token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200":
+          description: 新 token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens: { $ref: "#/components/schemas/Tokens" }
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+  /v1/auth/logout:
+    post:
+      summary: 退出当前会话
+      responses:
+        "204":
+          description: 已退出
+        "401":
+          $ref: "#/components/responses/Error"
+  /v1/account:
+    get:
+      summary: 当前账号
+      responses:
+        "200":
+          description: 账号
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+    delete:
+      summary: 注销账号（异步清理对象与数据）
+      responses:
+        "202":
+          description: 已受理
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: pending_deletion }
+  /v1/account/usage:
+    get:
+      summary: 配额与用量
+      responses:
+        "200":
+          description: 用量
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Usage" }
+  /v1/devices:
+    get:
+      summary: 设备列表
+      responses:
+        "200":
+          description: 设备
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/Device" }
+  /v1/devices/{deviceId}:
+    delete:
+      summary: 吊销设备及会话
+      parameters:
+        - $ref: "#/components/parameters/DeviceId"
+      responses:
+        "204":
+          description: 已吊销
+        "404":
+          $ref: "#/components/responses/Error"
+  /v1/vaults:
+    get:
+      summary: vault 列表
+      responses:
+        "200":
+          description: vault 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vaults:
+                    type: array
+                    items: { $ref: "#/components/schemas/Vault" }
+  /v1/vaults/{vaultId}/keystore:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+    get:
+      summary: 读取最新 keystore 版本
+      responses:
+        "200":
+          description: keystore
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Keystore" }
+        "404":
+          $ref: "#/components/responses/Error"
+    put:
+      summary: 追加 keystore 版本
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payloadBase64]
+              properties:
+                baseVersion: { type: integer, minimum: 0, default: 0 }
+                payloadBase64: { type: string }
+      responses:
+        "200":
+          description: 新版本
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer }
+                  updatedAt: { type: string, format: date-time }
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/media:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+    post:
+      summary: 创建 media 元数据记录
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [encryptedMeta]
+              properties:
+                encryptedMeta: { type: string, description: base64 编码的客户端密文元数据 }
+                clientRef: { type: string, maxLength: 128 }
+      responses:
+        "200":
+          description: 幂等命中已有 media
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Media" }
+        "201":
+          description: 新建 media
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Media" }
+        "400":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/sync:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - name: cursor
+        in: query
+        schema: { type: string }
+      - name: limit
+        in: query
+        schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    get:
+      summary: 拉取增量变更
+      responses:
+        "200":
+          description: 变更页
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vaultId: { type: string }
+                  changes:
+                    type: array
+                    items: { $ref: "#/components/schemas/MediaChange" }
+                  nextCursor: { type: string }
+                  hasMore: { type: boolean }
+        "400":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/urls:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+    post:
+      summary: 批量签发下载预签名 URL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { $ref: "#/components/schemas/UrlItem" }
+      responses:
+        "200":
+          description: 预签名 URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  urls:
+                    type: array
+                    items: { $ref: "#/components/schemas/UrlResponse" }
+        "404":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/media/{mediaId}/trash:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/MediaId"
+    post:
+      summary: 移入回收站
+      responses:
+        "200":
+          description: media
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Media" }
+        "409":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/media/{mediaId}/restore:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/MediaId"
+    post:
+      summary: 从回收站恢复
+      responses:
+        "200":
+          description: media
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Media" }
+        "409":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/media/{mediaId}:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/MediaId"
+    delete:
+      summary: 永久删除（先删除对象再删记录）
+      responses:
+        "204":
+          description: 已删除
+        "409":
+          $ref: "#/components/responses/Error"
+        "502":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/media/{mediaId}/uploads:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/MediaId"
+    post:
+      summary: 创建 variant 上传会话并预占配额
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [variant, sizeBytes]
+              properties:
+                variant: { type: string, enum: [original, preview, thumb] }
+                sizeBytes: { type: integer, minimum: 1 }
+      responses:
+        "201":
+          description: 上传会话
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  uploadId: { type: string }
+                  partSize: { type: integer }
+                  partCount: { type: integer }
+                  expiresAt: { type: string, format: date-time }
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/uploads/{uploadId}/part-urls:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/UploadId"
+    post:
+      summary: 批量签发分片上传预签名 URL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partNumbers]
+              properties:
+                partNumbers:
+                  type: array
+                  minItems: 1
+                  items: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: 分片 URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  urls:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        partNumber: { type: integer }
+                        url: { type: string, format: uri }
+                        expiresAt: { type: string, format: date-time }
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "410":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/uploads/{uploadId}/complete:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/UploadId"
+    post:
+      summary: 完成 multipart 上传
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parts]
+              properties:
+                parts:
+                  type: array
+                  items:
+                    type: object
+                    required: [partNumber, etag]
+                    properties:
+                      partNumber: { type: integer }
+                      etag: { type: string }
+      responses:
+        "200":
+          description: media
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Media" }
+        "422":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "410":
+          $ref: "#/components/responses/Error"
+  /v1/vaults/{vaultId}/uploads/{uploadId}:
+    parameters:
+      - $ref: "#/components/parameters/VaultId"
+      - $ref: "#/components/parameters/UploadId"
+    delete:
+      summary: 中止上传会话
+      responses:
+        "204":
+          description: 已中止
+        "409":
+          $ref: "#/components/responses/Error"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    VaultId:
+      name: vaultId
+      in: path
+      required: true
+      schema: { type: string }
+    MediaId:
+      name: mediaId
+      in: path
+      required: true
+      schema: { type: string }
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      schema: { type: string }
+    UploadId:
+      name: uploadId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    Error:
+      description: 错误
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  requestId: { type: string }
+  schemas:
+    Tokens:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        accessExpiresAt: { type: string, format: date-time }
+        refreshExpiresAt: { type: string, format: date-time }
+    AuthResponse:
+      type: object
+      properties:
+        account: { $ref: "#/components/schemas/Account" }
+        device: { $ref: "#/components/schemas/Device" }
+        vault: { $ref: "#/components/schemas/Vault" }
+        tokens: { $ref: "#/components/schemas/Tokens" }
+    Account:
+      type: object
+      properties:
+        id: { type: string }
+        email: { type: string, format: email }
+        name: { type: string }
+        region: { type: string }
+        plan: { type: string }
+        quotaBytes: { type: integer, format: int64 }
+        usedBytes: { type: integer, format: int64 }
+        reservedBytes: { type: integer, format: int64 }
+        vaultExists: { type: boolean }
+        vaults:
+          type: array
+          items: { $ref: "#/components/schemas/Vault" }
+    Device:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        platform: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+    Vault:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        createdAt: { type: string, format: date-time }
+    Usage:
+      type: object
+      properties:
+        usedBytes: { type: integer, format: int64 }
+        reservedBytes: { type: integer, format: int64 }
+        trashBytes: { type: integer, format: int64 }
+        quotaBytes: { type: integer, format: int64 }
+        overQuota: { type: boolean }
+        plan: { type: string }
+    Keystore:
+      type: object
+      properties:
+        version: { type: integer }
+        vaultId: { type: string }
+        payloadBase64: { type: string }
+        updatedAt: { type: string, format: date-time }
+    MediaVariant:
+      type: object
+      properties:
+        variant: { type: string, enum: [original, preview, thumb] }
+        sizeBytes: { type: integer, format: int64 }
+    Media:
+      type: object
+      properties:
+        mediaId: { type: string }
+        version: { type: integer }
+        status: { type: string, enum: [pending, active, trashed, deleted] }
+        encryptedMeta: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        variants:
+          type: array
+          items: { $ref: "#/components/schemas/MediaVariant" }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        trashedAt: { type: string, format: date-time }
+        purgeAfter: { type: string, format: date-time }
+        deletedAt: { type: string, format: date-time }
+    MediaChange:
+      allOf:
+        - type: object
+          properties:
+            op: { type: string, enum: [upsert, delete] }
+        - $ref: "#/components/schemas/Media"
+    UrlItem:
+      type: object
+      required: [mediaId, variant]
+      properties:
+        mediaId: { type: string }
+        variant: { type: string, enum: [original, preview, thumb] }
+    UrlResponse:
+      type: object
+      properties:
+        mediaId: { type: string }
+        variant: { type: string }
+        url: { type: string, format: uri }
+        expiresAt: { type: string, format: date-time }
